@@ -44,3 +44,11 @@ debugpy>=1.8.0            # optional: enables VS Code attach debugging for the s
 requests>=2.31.0
 scipy>=1.11.0
 numpy>=1.26.0
+
+# Imported at module level by ResnetGraph/ElsevierAPI/utils/utils.py (every runner and the agent service import it)
+psutil>=5.9.0
+certifi>=2023.0.0
+urllib3>=2.0.0
+
+# Import RNEF / rnef_to_json (XML hardened against XXE)
+defusedxml>=0.7.1
