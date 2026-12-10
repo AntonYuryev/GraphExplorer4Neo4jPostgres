@@ -776,6 +776,7 @@ class LLMConfigPayload(BaseModel):
     username:   Optional[str] = None
     password:   Optional[str] = None
     model_name: Optional[str] = None
+    auth_header: Optional[str] = None
     temperature: float = 0.2
     top_p:       float = 0.9
     json_mode:   bool = False
@@ -1322,49 +1323,19 @@ def _openai_client(llm: Dict):
     kwargs: Dict[str, Any] = {"api_key": api_key}
     if base_url:
         kwargs["base_url"] = base_url
-    # Portkey cloud (api.portkey.ai) uses x-portkey-api-key for auth.
-    # Cerebus (Elsevier's internal gateway) exposes an OpenAI-compatible endpoint
-    # and uses standard Authorization: Bearer <key> — the key goes in api_key, not
-    # a custom header. Keep x-portkey-api-key only for portkey.ai itself.
-    url_lower = (base_url or url or "").lower()
-    if _url_host_matches(base_url or url, "portkey.ai"):
-        kwargs["api_key"]          = "sk-portkey"          # SDK requires non-empty; ignored by gateway
+    # Optional custom auth header (Admin Settings -> provider "Auth Header (optional)").
+    # When set, the API key is sent in that header instead of the standard
+    # "Authorization: Bearer" (e.g. x-portkey-api-key for the Cerebus gateway).
+    # The SDK still requires a non-empty api_key, so a placeholder is passed.
+    auth_header = (llm.get("auth_header") or "").strip()
+    if auth_header:
+        kwargs["api_key"]         = "unused"
+        kwargs["default_headers"] = {auth_header: api_key}
+        log.info("[openai_client] custom auth header %r: base_url=%s key_present=%s",
+                 auth_header, base_url, bool(api_key))
+    elif _url_host_matches(base_url or url, "portkey.ai"):
+        kwargs["api_key"]          = "sk-portkey"
         kwargs["default_headers"]  = {"x-portkey-api-key": api_key}
-        log.info("[openai_client] Portkey.ai gateway: base_url=%s key_len=%d key_present=%s",
-                 base_url, len(api_key), bool(api_key))
-    elif "cerebus" in url_lower:
-        # Cerebus is a Portkey-based gateway. Requires x-portkey-api-key + x-portkey-provider.
-        # Provider is extracted from model name: @sandbox-shared-<provider>/<model>
-        # Falls back to a lookup table for known providers if pattern doesn't match.
-        _CEREBUS_PROVIDER_HINTS = {
-            "gpt": "openai", "o1": "openai", "o3": "openai", "o4": "openai",
-            "gemini": "google", "palm": "google",
-            "claude": "anthropic",
-            "llama": "meta", "mistral": "mistral", "mixtral": "mistral",
-            "command": "cohere", "embed": "cohere",
-        }
-        portkey_provider = ""
-        if "@sandbox-shared-" in model:
-            try:
-                portkey_provider = model.split("@sandbox-shared-")[1].split("/")[0]
-            except Exception:
-                pass
-        if not portkey_provider:
-            # Fallback: infer from model name keywords
-            model_lower = model.lower()
-            for hint, provider in _CEREBUS_PROVIDER_HINTS.items():
-                if hint in model_lower:
-                    portkey_provider = provider
-                    break
-        cerebus_headers: Dict[str, str] = {"x-portkey-api-key": api_key}
-        if portkey_provider:
-            cerebus_headers["x-portkey-provider"] = portkey_provider
-        else:
-            log.warning("[openai_client] Cerebus: could not infer x-portkey-provider from model=%r — call may fail", model)
-        kwargs["api_key"]         = "sk-portkey"   # non-empty placeholder; actual auth via headers
-        kwargs["default_headers"] = cerebus_headers
-        log.info("[openai_client] Cerebus/Portkey gateway: base_url=%s provider=%s key_len=%d key_present=%s",
-                 base_url, portkey_provider, len(api_key), bool(api_key))
     return _openai_mod.OpenAI(**kwargs)
 
 # Text2Cypher action-parsing helpers (_strip_actions_from_reply, _extract_action,
@@ -2004,13 +1975,6 @@ def list_models(req: ListModelsRequest):
             log.exception("Anthropic /list-models unexpected error: %s", _safe_exc_str(e))
             return {"models": [], "error": "Internal error while listing models"}
 
-    # ── Portkey / Cerebus gateway ─────────────────────────────────────────────
-    # These gateways have no /models endpoint and use x-portkey-api-key for auth.
-    # Return an empty list with a clear message so the UI prompts manual entry.
-    base_url_lower = base_url.lower()
-    if "portkey" in base_url_lower or "cerebus" in base_url_lower:
-        return {"models": [], "error": "Portkey/Cerebus gateway has no /models endpoint — type the model name directly in the Model field (e.g. @sandbox-shared-google/gemini-3.6-flash)"}
-
     # ── OpenAI-compatible /models ──────────────────────────────────────────────
     # base_url here is the ALLOWLISTED literal returned by
     # _resolve_allowlisted_provider_url() above — matched against the
@@ -2021,17 +1985,26 @@ def list_models(req: ListModelsRequest):
     # depth in case the allowlist itself is ever misconfigured with a
     # hostname that later re-resolves somewhere unsafe.
     try:
-        http_req = _urllib_req.Request(
-            base_url + "/models",
-            headers={"Authorization": f"Bearer {apikey}"}
-        )
+        # Key falls back to the user's saved one when the dialog sent none (or the mask).
+        if not apikey or apikey == _MASKED_KEY_PLACEHOLDER:
+            apikey = _resolve_llm_cfg(_current_username.get()).get("apikey", "") or ""
+        # Optional per-provider auth header (admin setting "Auth Header (optional)"),
+        # e.g. x-portkey-api-key; default is the standard Authorization: Bearer.
+        auth_header = ""
+        _llm_cfg = _state.get("llm", {})
+        for _p in list(_llm_cfg.get("default_providers") or []) + list(_llm_cfg.get("custom_providers") or []):
+            if (_p.get("url") or "").rstrip("/").lower() == base_url.lower():
+                auth_header = (_p.get("auth_header") or "").strip()
+                break
+        headers = {auth_header: apikey} if auth_header else {"Authorization": f"Bearer {apikey}"}
+        http_req = _urllib_req.Request(base_url + "/models", headers=headers)
         with _urllib_req.urlopen(http_req, timeout=10) as r:
             data = json.loads(r.read())
         models = sorted([m["id"] for m in data.get("data", [])])
         return {"models": models}
     except _urllib_err.HTTPError as he:
         log.exception("OpenAI-compatible /list-models HTTP error: %s", _safe_http_error_str(he, 500))
-        return {"models": [], "error": "Internal error while listing models"}
+        return {"models": [], "error": "The provider did not return a model list (HTTP %d) - type the model name directly." % int(he.code)}
     except Exception as e:
         log.exception("OpenAI-compatible /list-models unexpected error: %s", _safe_exc_str(e))
         return {"models": [], "error": "Internal error while listing models"}
