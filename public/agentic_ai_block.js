@@ -139,7 +139,7 @@ function _agentPollStatus() {
   clearTimeout(_agentStatusTimer);
   api('/api/agent/health', null, 'GET')
     .then(function(r) { _agentApplyHealth(r); })
-    .catch(function()  { _agentSchemaReady = null; _agentSetStatus(false, 'service unavailable'); })
+    .catch(function()  { _agentSchemaReady = null; _agentSetStatus(false, 'AI agent service is starting…'); })
     .then(function() {
       if (!_agentPanelOpen) return;
       // poll quickly while the schema is still loading so the panel unlocks as soon as it is there
@@ -171,10 +171,12 @@ async function agentSend() {
   // agent can be opened before that has happened; then the LLM must not be called (it ended in the misleading
   // "Neo4j not configured" error). Ask the service now, and keep the typed text so the user can simply send again.
   if (_agentCurrentMode === 'text2cypher' && _agentSchemaReady !== true) {
-    var _ready = false;
-    try { _ready = _agentApplyHealth(await api('/api/agent/health', null, 'GET')); } catch (_e) { _ready = false; }
+    var _ready = false, _serviceDown = false;
+    try { _ready = _agentApplyHealth(await api('/api/agent/health', null, 'GET')); } catch (_e) { _ready = false; _serviceDown = true; }
     if (!_ready) {
-      _agentAppendMessage('assistant', 'Database schema is loading… please wait a moment, then send your question again.');
+      _agentAppendMessage('assistant', _serviceDown
+        ? 'The AI agent service is being prepared (it is starting). Please wait a moment, then send your question again.'
+        : 'Database schema is loading… please wait a moment, then send your question again.');
       _agentPollStatus();
       return;
     }
@@ -1572,6 +1574,24 @@ function _llmsSig() {
   return parts.join('');
 }
 
+// "Auth Header (optional)" box of a custom provider: name of the HTTP header that carries the API key
+// (e.g. x-portkey-api-key for the Cerebus gateway). Empty = standard "Authorization: Bearer".
+function _llmsAuthInputHtml(value) {
+  return '<input type="text" placeholder="Auth Header (optional)" title="HTTP header that carries the API key, e.g. x-portkey-api-key. Leave empty for the standard Authorization: Bearer." value="' +
+         escHtml(String(value || '')) + '" class="llms-provider-auth" style="flex:1;background:#1a1f30;border:1px solid #3a3f55;border-radius:3px;color:#e0e0e0;padding:5px 8px;font-size:12px">';
+}
+var _llmsKnownProviders = [];   // providers as last loaded from the server: [{name,url,auth_header}]
+// Auth header of the provider whose URL is `url`. Admin edits not saved yet (rows in the dialog) win over the server list.
+function _llmsAuthHeaderFor(url) {
+  var found = '';
+  _llmsKnownProviders.forEach(function(p) { if (p.url === url && p.auth_header) found = p.auth_header; });
+  document.querySelectorAll('#llms-providers-list > div').forEach(function(row) {
+    var u = row.querySelector('.llms-provider-url'), a = row.querySelector('.llms-provider-auth');
+    if (u && a && u.value.trim() === url) found = a.value.trim();
+  });
+  return found;
+}
+
 async function openLLMSettings() {
   _saveGuardReset('llm', 'llms-save-btn');
   _saveGuardWatch('llm-settings-modal', 'llm', 'llms-save-btn', _llmsSig);
@@ -1593,6 +1613,7 @@ async function openLLMSettings() {
       data = { providers: [] };
     }
 
+    _llmsKnownProviders = Array.isArray(data.providers) ? data.providers : [];
     // Show/hide admin section based on actual user role
     var adminSection = document.getElementById('llms-admin-section');
     if (isAdmin) {
@@ -1607,6 +1628,7 @@ async function openLLMSettings() {
           row.style.cssText = 'display:flex;gap:8px;align-items:center;padding:8px;background:#252a40;border-radius:4px;border:1px solid #3a3f55';
           row.innerHTML = '<input type="text" placeholder="Provider name" value="' + escHtml(String(provider.name || '')) + '" data-index="' + index + '" class="llms-provider-name" style="flex:1;background:#1a1f30;border:1px solid #3a3f55;border-radius:3px;color:#e0e0e0;padding:5px 8px;font-size:12px">' +
                           '<input type="text" placeholder="API URL" value="' + escHtml(String(provider.url || '')) + '" data-index="' + index + '" class="llms-provider-url" style="flex:1;background:#1a1f30;border:1px solid #3a3f55;border-radius:3px;color:#e0e0e0;padding:5px 8px;font-size:12px">' +
+                          _llmsAuthInputHtml(provider.auth_header) +
                           '<button type="button" onclick="llmsRemoveProvider(' + index + ')" style="padding:3px 8px;background:#3a2a2a;border:1px solid #5a3a3a;border-radius:3px;color:#d0a0a0;font-size:11px;cursor:pointer">Remove</button>';
           providersList.appendChild(row);
         });
@@ -1767,7 +1789,8 @@ async function llmsUserTestConnection() {
       llm: {
         url:        provUrl,
         apikey:     (apiKey === '••••••••') ? '' : apiKey,
-        model_name: modelName
+        model_name: modelName,
+        auth_header: _llmsAuthHeaderFor(provUrl)
       }
     });
 
@@ -1796,6 +1819,7 @@ function llmsAddProvider() {
   row.style.cssText = 'display:flex;gap:8px;align-items:center;padding:8px;background:#252a40;border-radius:4px;border:1px solid #3a3f55';
   row.innerHTML = '<input type="text" placeholder="Provider name" value="" data-index="' + index + '" class="llms-provider-name" style="flex:1;background:#1a1f30;border:1px solid #3a3f55;border-radius:3px;color:#e0e0e0;padding:5px 8px;font-size:12px">' +
                   '<input type="text" placeholder="API URL" value="" data-index="' + index + '" class="llms-provider-url" style="flex:1;background:#1a1f30;border:1px solid #3a3f55;border-radius:3px;color:#e0e0e0;padding:5px 8px;font-size:12px">' +
+                  _llmsAuthInputHtml('') +
                   '<button type="button" onclick="llmsRemoveProvider(' + index + ')" style="padding:3px 8px;background:#3a2a2a;border:1px solid #5a3a3a;border-radius:3px;color:#d0a0a0;font-size:11px;cursor:pointer">Remove</button>';
   providersList.appendChild(row);
 }
@@ -1839,6 +1863,7 @@ async function saveLLMSettings() {
     var userPayload = {
       provider_name: providerName,
       url:           providerUrl,
+      auth_header:   _llmsAuthHeaderFor(providerUrl),
       apikey:        document.getElementById('llms-user-apikey').value,
       model_name:    document.getElementById('llms-user-model').value.trim() || '',
       temperature:   parseFloat(document.getElementById('llms-user-temperature').value) || 0.2,
@@ -1860,7 +1885,8 @@ async function saveLLMSettings() {
           if (nameInput && urlInput && nameInput.value.trim() && urlInput.value.trim()) {
             custom_providers.push({
               name: nameInput.value.trim(),
-              url: urlInput.value.trim()
+              url: urlInput.value.trim(),
+              auth_header: (row.querySelector('.llms-provider-auth') || { value: '' }).value.trim()
             });
           }
         });
