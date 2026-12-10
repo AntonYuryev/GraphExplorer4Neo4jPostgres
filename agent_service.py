@@ -2305,7 +2305,7 @@ def save_examples(payload: ExamplesPayload):
     return {"ok": True, "count": len(cleaned)}
 
 if __name__ == "__main__":
-    port = int(os.environ.get("AGENT_PORT", 7071))
+    port = int(os.environ.get("AGENT_PORT", 3001))
     log.info("Graph Explorer Agent Service starting on port %d", port)
 
     # Kill any stale process holding the port before binding.
