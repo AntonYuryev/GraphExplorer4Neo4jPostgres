@@ -56,7 +56,7 @@
       <span id="current-db-pair" style="display:none" title="The Neo4j / Postgres database pair you are connected to — click to change (Settings → Database)" onclick="openDatabasesDialog()"></span>
     </div>
     <div id="header-center">
-      <div id="graph-stats"></div><div id="progress-msg" style="display:none;margin-left:14px;padding:2px 12px;background:#1e2235;border:1px solid #4f8ef7;border-radius:12px;color:#7ab4ff;font-size:12px;font-style:italic;white-space:nowrap;"></div><button id="undo-btn" onclick="undoGraphOperation()" title="Undo last graph operation" disabled style="margin-left:10px;padding:1px 8px;font-size:13px;background:transparent;border:1px solid #3a3f55;border-radius:4px;color:#7a8099;cursor:pointer;opacity:0.4">↩</button><button id="redo-btn" onclick="redoGraphOperation()" title="Redo last undone operation" disabled style="margin-left:2px;padding:1px 8px;font-size:13px;background:transparent;border:1px solid #3a3f55;border-radius:4px;color:#7a8099;cursor:pointer;opacity:0.4">↪</button><button onclick="zoomOut()" title="Zoom Out" style="margin-left:6px;padding:1px 8px;font-size:11px;background:transparent;border:1px solid #3a3f55;border-radius:4px;color:#7a8099;cursor:pointer">−</button><button id="fit-btn" onclick="zoomFit()" title="Fit graph to window" style="margin-left:2px;padding:1px 8px;font-size:11px;background:transparent;border:1px solid #3a3f55;border-radius:4px;color:#7a8099;cursor:pointer">Fit</button><button onclick="zoomIn()" title="Zoom In" style="margin-left:2px;padding:1px 8px;font-size:11px;background:transparent;border:1px solid #3a3f55;border-radius:4px;color:#7a8099;cursor:pointer">+</button><span title="Layout Scale — spreads or compresses node positions without changing node size. Resets when a new layout is applied." style="margin-left:8px;display:inline-flex;align-items:center;gap:3px;vertical-align:middle"><span style="font-size:10px;color:#7a8099;white-space:nowrap">Scale</span><input type="range" id="layout-scale-slider" min="0.01" max="4" step="0.05" value="1" style="width:72px;cursor:pointer;accent-color:#4f8ef7;vertical-align:middle" oninput="applyLayoutScale(this.value)"><span id="layout-scale-label" style="font-size:10px;color:#7a8099;min-width:26px;text-align:right">1×</span></span><button onclick="alignNodesHorizontally()" title="Align selected nodes horizontally (same Y as focus node)" style="margin-left:6px;padding:2px 5px;background:transparent;border:1px solid #3a3f55;border-radius:4px;cursor:pointer;line-height:0"><svg viewBox="0 0 26 16" width="22" height="13" xmlns="http://www.w3.org/2000/svg" style="vertical-align:middle"><line x1="1" y1="8" x2="25" y2="8" stroke="#5a6080" stroke-width="1.2"/><circle cx="5"  cy="8" r="4" fill="#3a3f55" stroke="#7a8099" stroke-width="1.2"/><circle cx="13" cy="8" r="4" fill="#3a3f55" stroke="#7a8099" stroke-width="1.2"/><circle cx="21" cy="8" r="4" fill="#3a3f55" stroke="#7a8099" stroke-width="1.2"/></svg></button><button onclick="alignNodesVertically()" title="Align selected nodes vertically (same X as focus node)" style="margin-left:2px;padding:2px 5px;background:transparent;border:1px solid #3a3f55;border-radius:4px;cursor:pointer;line-height:0"><svg viewBox="0 0 16 26" width="13" height="22" xmlns="http://www.w3.org/2000/svg" style="vertical-align:middle"><line x1="8" y1="1" x2="8" y2="25" stroke="#5a6080" stroke-width="1.2"/><circle cx="8" cy="5"  r="4" fill="#3a3f55" stroke="#7a8099" stroke-width="1.2"/><circle cx="8" cy="13" r="4" fill="#3a3f55" stroke="#7a8099" stroke-width="1.2"/><circle cx="8" cy="21" r="4" fill="#3a3f55" stroke="#7a8099" stroke-width="1.2"/></svg></button><button id="highlight-btn" onclick="toggleHighlightPicker(event)" title="Highlight selected nodes" style="margin-left:8px;padding:2px 5px;background:transparent;border:1px solid #3a3f55;border-radius:4px;cursor:pointer;line-height:0"><svg viewBox="0 0 20 20" width="16" height="16" xmlns="http://www.w3.org/2000/svg" style="vertical-align:middle"><circle cx="10" cy="10" r="9.5" fill="#e74c3c" fill-opacity="0.75"/><circle cx="10" cy="10" r="5" fill="#f1c40f"/></svg></button><button id="nodecolor-btn" onclick="toggleNodeColorPicker(event)" title="Change node color" style="margin-left:2px;padding:2px 5px;background:transparent;border:1px solid #3a3f55;border-radius:4px;cursor:pointer;line-height:0"><svg viewBox="0 0 28 22" width="19" height="12" xmlns="http://www.w3.org/2000/svg" style="vertical-align:middle"><line x1="7" y1="7" x2="21" y2="7" stroke="#5a6080" stroke-width="1.5"/><line x1="7" y1="7" x2="14" y2="18" stroke="#5a6080" stroke-width="1.5"/><line x1="21" y1="7" x2="14" y2="18" stroke="#5a6080" stroke-width="1.5"/><circle cx="7" cy="7" r="5.5" fill="#e74c3c"/><circle cx="21" cy="7" r="5.5" fill="#f1c40f"/><circle cx="14" cy="18" r="5.5" fill="#3498db"/></svg></button><button id="find-btn" onclick="toggleFindPopup(event)" title="Find nodes on graph" style="margin-left:8px;padding:2px 6px;background:transparent;border:1px solid #3a3f55;border-radius:4px;cursor:pointer;line-height:0"><svg viewBox="0 0 16 16" width="14" height="14" xmlns="http://www.w3.org/2000/svg" style="vertical-align:middle"><circle cx="6.5" cy="6.5" r="4.5" fill="none" stroke="#7a8099" stroke-width="1.6"/><line x1="10" y1="10" x2="14.5" y2="14.5" stroke="#7a8099" stroke-width="1.6" stroke-linecap="round"/></svg></button><button onclick="resizeSelectedNodes(1.3)" title="Increase node size" style="margin-left:8px;padding:1px 8px;font-size:13px;background:transparent;border:1px solid #3a3f55;border-radius:4px;color:#7a8099;cursor:pointer">⊕</button><button onclick="resizeSelectedNodes(0.77)" title="Decrease node size" style="margin-left:2px;padding:1px 8px;font-size:13px;background:transparent;border:1px solid #3a3f55;border-radius:4px;color:#7a8099;cursor:pointer">⊖</button>
+      <div id="graph-stats"></div><div id="progress-msg" style="display:none;margin-left:14px;padding:2px 12px;background:#1e2235;border:1px solid #4f8ef7;border-radius:12px;color:#7ab4ff;font-size:12px;font-style:italic;white-space:nowrap;"></div><button id="undo-btn" onclick="undoGraphOperation()" title="Undo last graph operation" disabled style="margin-left:10px;padding:1px 8px;font-size:13px;background:transparent;border:1px solid #3a3f55;border-radius:4px;color:#7a8099;cursor:pointer;opacity:0.4">↩</button><button id="redo-btn" onclick="redoGraphOperation()" title="Redo last undone operation" disabled style="margin-left:2px;padding:1px 8px;font-size:13px;background:transparent;border:1px solid #3a3f55;border-radius:4px;color:#7a8099;cursor:pointer;opacity:0.4">↪</button><button onclick="zoomOut()" title="Zoom Out" style="margin-left:6px;padding:1px 8px;font-size:11px;background:transparent;border:1px solid #3a3f55;border-radius:4px;color:#7a8099;cursor:pointer">−</button><button id="fit-btn" onclick="zoomFit()" title="Fit graph to window" style="margin-left:2px;padding:1px 8px;font-size:11px;background:transparent;border:1px solid #3a3f55;border-radius:4px;color:#7a8099;cursor:pointer">Fit</button><button onclick="zoomIn()" title="Zoom In" style="margin-left:2px;padding:1px 8px;font-size:11px;background:transparent;border:1px solid #3a3f55;border-radius:4px;color:#7a8099;cursor:pointer">+</button><span title="Layout Scale — spreads or compresses node positions without changing node size. Resets when a new layout is applied." style="margin-left:8px;display:inline-flex;align-items:center;gap:3px;vertical-align:middle"><span style="font-size:10px;color:#7a8099;white-space:nowrap">Scale</span><input type="range" id="layout-scale-slider" min="-2" max="1" step="0.01" value="0" style="width:150px;cursor:pointer;accent-color:#4f8ef7;vertical-align:middle" oninput="applyLayoutScale(this.value)"><span id="layout-scale-label" style="font-size:10px;color:#7a8099;min-width:26px;text-align:right">1×</span></span><button onclick="alignNodesHorizontally()" title="Align selected nodes horizontally (same Y as focus node)" style="margin-left:6px;padding:2px 5px;background:transparent;border:1px solid #3a3f55;border-radius:4px;cursor:pointer;line-height:0"><svg viewBox="0 0 26 16" width="22" height="13" xmlns="http://www.w3.org/2000/svg" style="vertical-align:middle"><line x1="1" y1="8" x2="25" y2="8" stroke="#5a6080" stroke-width="1.2"/><circle cx="5"  cy="8" r="4" fill="#3a3f55" stroke="#7a8099" stroke-width="1.2"/><circle cx="13" cy="8" r="4" fill="#3a3f55" stroke="#7a8099" stroke-width="1.2"/><circle cx="21" cy="8" r="4" fill="#3a3f55" stroke="#7a8099" stroke-width="1.2"/></svg></button><button onclick="alignNodesVertically()" title="Align selected nodes vertically (same X as focus node)" style="margin-left:2px;padding:2px 5px;background:transparent;border:1px solid #3a3f55;border-radius:4px;cursor:pointer;line-height:0"><svg viewBox="0 0 16 26" width="13" height="22" xmlns="http://www.w3.org/2000/svg" style="vertical-align:middle"><line x1="8" y1="1" x2="8" y2="25" stroke="#5a6080" stroke-width="1.2"/><circle cx="8" cy="5"  r="4" fill="#3a3f55" stroke="#7a8099" stroke-width="1.2"/><circle cx="8" cy="13" r="4" fill="#3a3f55" stroke="#7a8099" stroke-width="1.2"/><circle cx="8" cy="21" r="4" fill="#3a3f55" stroke="#7a8099" stroke-width="1.2"/></svg></button><button id="highlight-btn" onclick="toggleHighlightPicker(event)" title="Highlight selected nodes" style="margin-left:8px;padding:2px 5px;background:transparent;border:1px solid #3a3f55;border-radius:4px;cursor:pointer;line-height:0"><svg viewBox="0 0 20 20" width="16" height="16" xmlns="http://www.w3.org/2000/svg" style="vertical-align:middle"><circle cx="10" cy="10" r="9.5" fill="#e74c3c" fill-opacity="0.75"/><circle cx="10" cy="10" r="5" fill="#f1c40f"/></svg></button><button id="nodecolor-btn" onclick="toggleNodeColorPicker(event)" title="Change node color" style="margin-left:2px;padding:2px 5px;background:transparent;border:1px solid #3a3f55;border-radius:4px;cursor:pointer;line-height:0"><svg viewBox="0 0 28 22" width="19" height="12" xmlns="http://www.w3.org/2000/svg" style="vertical-align:middle"><line x1="7" y1="7" x2="21" y2="7" stroke="#5a6080" stroke-width="1.5"/><line x1="7" y1="7" x2="14" y2="18" stroke="#5a6080" stroke-width="1.5"/><line x1="21" y1="7" x2="14" y2="18" stroke="#5a6080" stroke-width="1.5"/><circle cx="7" cy="7" r="5.5" fill="#e74c3c"/><circle cx="21" cy="7" r="5.5" fill="#f1c40f"/><circle cx="14" cy="18" r="5.5" fill="#3498db"/></svg></button><button id="find-btn" onclick="toggleFindPopup(event)" title="Find nodes on graph" style="margin-left:8px;padding:2px 6px;background:transparent;border:1px solid #3a3f55;border-radius:4px;cursor:pointer;line-height:0"><svg viewBox="0 0 16 16" width="14" height="14" xmlns="http://www.w3.org/2000/svg" style="vertical-align:middle"><circle cx="6.5" cy="6.5" r="4.5" fill="none" stroke="#7a8099" stroke-width="1.6"/><line x1="10" y1="10" x2="14.5" y2="14.5" stroke="#7a8099" stroke-width="1.6" stroke-linecap="round"/></svg></button><button onclick="resizeSelectedNodes(1.3)" title="Increase node size" style="margin-left:8px;padding:1px 8px;font-size:13px;background:transparent;border:1px solid #3a3f55;border-radius:4px;color:#7a8099;cursor:pointer">⊕</button><button onclick="resizeSelectedNodes(0.77)" title="Decrease node size" style="margin-left:2px;padding:1px 8px;font-size:13px;background:transparent;border:1px solid #3a3f55;border-radius:4px;color:#7a8099;cursor:pointer">⊖</button>
     </div>
     <div id="header-right">
       <span id="current-user-label"></span>
@@ -100,6 +100,8 @@
       <div class="menu-dropdown">
         <div class="menu-item" onclick="document.getElementById('load-file-input').click();closeMenus()">Load subgraph</div>
         <div class="menu-item" onclick="promptSaveSubgraph();closeMenus()">Save subgraph</div>
+        <div class="menu-separator"></div>
+        <div class="menu-item" onclick="mergeSimilarRelations();closeMenus()">Merge similar relations</div>
         <div class="menu-separator"></div>
         <div class="menu-item has-sub">Export Relations
           <div class="menu-submenu">
@@ -166,6 +168,7 @@
         </div>
         <div class="menu-separator"></div>
         <div class="menu-item" onclick="openSankeyDialog();closeMenus()">Sankey diagram</div>
+        <div class="menu-item" onclick="removeUnconnectedNodes();closeMenus()">Remove unconnected nodes</div>
         <div id="view-graph-items">
           <div class="menu-separator"></div>
           <div class="menu-item has-sub">Zoom
@@ -313,6 +316,12 @@
       </div>
     </div>
 
+    <!-- Ranking: the items come from the RANKING_TOOLS list in app.js, so a new ranking tool is one entry there -->
+    <div class="menu-entry" id="me-ranking">
+      <div class="menu-label" onclick="toggleMenu('me-ranking')" onmouseenter="hoverMenu('me-ranking')">Ranking</div>
+      <div class="menu-dropdown" id="ranking-menu-items"></div>
+    </div>
+
     <!-- Database -->
     <div class="menu-entry" id="me-database">
       <div class="menu-label" onclick="toggleMenu('me-database')" onmouseenter="hoverMenu('me-database')">Database</div>
@@ -329,10 +338,10 @@
             <div class="menu-item" onclick="openSqlHistory();closeMenus()">SQL history</div>
           </div>
         </div>
+        <div class="menu-item" onclick="openSql2CypherDialog();closeMenus()" title="Run a Postgres query on reference or node and show the matching relations / nodes from Neo4j">SQL2Cypher</div>
         <div class="menu-separator"></div>
         <div class="menu-item" onclick="openLoadNodePropertiesDialog();closeMenus()">Load node properties</div>
         <div class="menu-item" onclick="loadSimilarRelations();closeMenus()">Load similar relations</div>
-        <div class="menu-item" onclick="mergeSimilarRelations();closeMenus()">Merge similar relations</div>
         <div class="menu-separator"></div>
         <!-- Enabled only while a Source filter is active — see updateSourceMenuItems() -->
         <div class="menu-item disabled" id="mi-unique-to-source" title="Turn on a Source filter (🔬 Sources) first" onclick="findRelationsUniqueToFilteredSource();closeMenus()">Relations unique to filtered source</div>
@@ -342,7 +351,14 @@
         <div class="menu-item" id="mi-curate" style="display:none" onclick="openCurateDialog();closeMenus()">Curate</div>
         <div class="menu-item" id="mi-refcount" style="display:none" onclick="openCurateDialog('refcount');closeMenus()">Update relations</div>
         <div class="menu-separator"></div>
+        <!-- Enabled while nodes or relations are selected in the graph view (user / admin only) — see updateDeleteDbMenu() -->
+        <div class="menu-item disabled" id="mi-delete-db" title="Select nodes or relations in the graph first" onclick="deleteSelectedFromDatabase();closeMenus()">Delete selected from database</div>
+        <!-- Enabled while two or more nodes are selected (user / admin only) — see updateDeleteDbMenu() -->
+        <div class="menu-item disabled" id="mi-merge-db" title="Select two or more entities in the graph first" onclick="openMergeEntitiesDialog();closeMenus()">Merge selected entities</div>
+        <div class="menu-item disabled" id="mi-merge-rel" title="Select two or more relations in the graph first" onclick="openMergeRelationsDialog();closeMenus()">Merge selected relations</div>
+        <div class="menu-separator"></div>
         <div class="menu-item" onclick="openStatisticsDialog();closeMenus()">Statistics</div>
+        <div class="menu-item" onclick="reloadDatabaseSchema();closeMenus()" title="Read labels, relation types and property keys from the database again (the schema is cached)">Reload schema</div>
       </div>
     </div>
 
@@ -496,6 +512,151 @@
       <div class="modal-actions" style="margin-top:12px">
         <button class="btn-ghost" onclick="document.getElementById('sql-modal').style.display='none'">Close</button>
         <button class="btn-primary" onclick="runSqlQuery()">▶ Run</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Ranking → Indications for targets: input dialog (also shows the progress of the run) -->
+  <div id="rk-modal" class="modal-backdrop" style="display:none">
+    <div class="modal-box" style="width:640px;max-width:95vw;max-height:92vh;overflow:auto" onclick="event.stopPropagation()">
+      <h3>Ranking → Indications for targets</h3>
+      <div id="rk-form">
+        <label style="font-size:12px;color:#7a8099">Targets <span style="color:#e05560">*</span> — one target name per row (1 to 10); partners (optional); weight (optional) 0 to 1</label>
+        <div id="rk-target-rows"></div>
+        <button type="button" class="btn-ghost" id="rk-add-row" onclick="_rkAddRow()" title="Add another target" style="margin-top:4px;padding:2px 12px">+</button>
+        <div id="rk-targets-msg" style="font-size:11px;min-height:15px;color:#e05560"></div>
+
+        <label style="font-size:12px;color:#7a8099">Indication types <span style="color:#e05560">*</span> — comma-separated</label>
+        <input type="text" id="rk-indication-types" autocomplete="off" oninput="_rkValidate()">
+        <div id="rk-types-msg" style="font-size:11px;min-height:15px;color:#e05560"></div>
+
+        <div style="display:flex;gap:22px;flex-wrap:wrap;align-items:flex-end;margin:2px 0 4px">
+          <div>
+            <label style="font-size:12px;color:#7a8099;display:block">Max number of descendants</label>
+            <input type="number" id="rk-max-parent" min="0" step="1" style="width:120px" oninput="_rkValidate()">
+          </div>
+          <div>
+            <label style="font-size:12px;color:#7a8099;display:block">Drug mode of action</label>
+            <select id="rk-moa" style="min-width:140px">
+              <option value="-1" selected>antagonist</option>
+              <option value="1">agonist</option>
+            </select>
+          </div>
+          <label style="margin:0 0 6px;display:flex;align-items:center;gap:6px;cursor:pointer;font-size:12px;color:#c0c4d4"><input type="checkbox" id="rk-bibliography" style="width:auto;margin:0"> Add bibliography</label>
+        </div>
+        <div style="margin:2px 0 6px">
+          <label style="margin:0 0 4px;display:flex;align-items:center;gap:6px;cursor:pointer;font-size:12px;color:#c0c4d4"><input type="checkbox" id="rk-biomarker" style="width:auto;margin:0" onchange="_rkSavePredict()"> Predict indications from biomarker state</label>
+          <label style="margin:0 0 4px;display:flex;align-items:center;gap:6px;cursor:pointer;font-size:12px;color:#c0c4d4"><input type="checkbox" id="rk-modulators" style="width:auto;margin:0" onchange="_rkSavePredict()"> Predict indications from chemical modulators clinical effects</label>
+          <label style="margin:0 0 4px;display:flex;align-items:center;gap:6px;cursor:pointer;font-size:12px;color:#c0c4d4"><input type="checkbox" id="rk-cells" style="width:auto;margin:0" onchange="_rkSavePredict()"> Predict indications from clinical effects of target secreting cells</label>
+        </div>
+        <div id="rk-parent-msg" style="font-size:11px;min-height:15px;color:#e05560"></div>
+
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:nowrap;margin-top:6px">
+          <label style="font-size:12px;color:#7a8099;margin:0;white-space:nowrap">Max number of partners:</label>
+          <select id="rk-max-partners" style="width:54px;min-width:0;flex:none;padding:4px 6px;margin:0"><option>1</option><option>2</option><option>3</option><option>4</option><option selected>5</option></select>
+          <span style="font-size:11px;color:#7a8099">if no partners are entered above, the app will attempt to find ligands for receptor targets and receptors for ligand targets.</span>
+        </div>
+      </div>
+
+      <div id="rk-error" class="error-msg" style="display:none;margin-top:8px"></div>
+
+      <div id="rk-progress" style="display:none;margin-top:10px">
+        <div style="height:6px;background:#1a1f33;border-radius:3px;overflow:hidden"><div style="height:100%;width:40%;background:#4a7bd0;animation:rkslide 1.4s ease-in-out infinite alternate"></div></div>
+        <div id="rk-status" style="margin-top:6px;font-size:12px;color:#c0c4d4"></div>
+        <pre id="rk-messages" style="margin:8px 0 0;height:180px;overflow:auto;background:#0d1020;border:1px solid #2d3147;border-radius:6px;padding:8px 10px;font-size:11px;line-height:1.4;white-space:pre-wrap;color:#c8cde4"></pre>
+      </div>
+
+      <div class="modal-actions" style="margin-top:12px">
+        <button class="btn-ghost" id="rk-stop-btn" style="display:none;color:#e05560;border-color:#e05560" onclick="stopRankingRun()">■ Cancel run</button>
+        <button class="btn-ghost" id="rk-cancel-btn" onclick="closeRankingDialog()">Cancel</button>
+        <button class="btn-primary" id="rk-run-btn" onclick="runRankingIndications()">▶ Run</button>
+      </div>
+    </div>
+  </div>
+  <style>@keyframes rkslide { from { margin-left: 0 } to { margin-left: 60% } }</style>
+
+  <!-- Ranking: "M out of N targets found. Do you want to proceed?" -->
+  <div id="rk-confirm-modal" class="modal-backdrop" style="display:none;z-index:2100">
+    <div class="modal-box" style="width:520px;max-width:95vw" onclick="event.stopPropagation()">
+      <h3>Ranking → Indications for targets</h3>
+      <p id="rk-confirm-msg" style="font-size:13px;color:#c0c4d4;margin:4px 0 6px"></p>
+      <div id="rk-confirm-table" style="max-height:40vh;overflow:auto;margin:6px 0"></div>
+      <div class="modal-actions" style="margin-top:14px">
+        <button class="btn-ghost" onclick="_rkConfirmChoice(false)">Cancel</button>
+        <button class="btn-primary" onclick="_rkConfirmChoice(true)">Yes</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Ranking: saved results (ranking_results/ on the server) -->
+  <div id="rk-saved-modal" class="modal-backdrop" style="display:none">
+    <div class="modal-box" style="width:1000px;max-width:96vw;max-height:80vh;display:flex;flex-direction:column" onclick="event.stopPropagation()">
+      <h3>Ranking → Saved results</h3>
+      <div id="rk-saved-list" style="flex:1;min-height:0;overflow:auto;border:1px solid #2d3147;border-radius:6px;background:#0d1020"></div>
+      <div style="display:flex;justify-content:flex-end;margin-top:8px">
+        <button class="btn-ghost" onclick="closeSavedRankings()">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Ranking: results, one tab per DataFrame -->
+  <div id="rk-results-modal" class="modal-backdrop" style="display:none">
+    <div class="modal-box" style="width:1300px;max-width:97vw;height:88vh;display:flex;flex-direction:column" onclick="event.stopPropagation()">
+      <h3 id="rk-results-title">Indications for targets</h3>
+      <div id="rk-tabs" style="display:flex;gap:2px;flex-wrap:wrap;border-bottom:1px solid #2d3147;margin-bottom:6px"></div>
+      <div style="display:flex;justify-content:flex-end;margin-bottom:4px">
+        <button class="btn-ghost" style="padding:2px 10px;font-size:12px;margin-right:6px" onclick="_rkAutofit()" title="Fit the width of every column to its longest text on this page (or drag a column border; double-click a border to fit one column)">Autofit</button>
+        <button class="btn-ghost" style="padding:2px 10px;font-size:12px" onclick="_rkColMenu(event)" title="Show or hide columns; drag the column headers to reorder them">Columns ▾</button>
+      </div>
+      <div id="rk-filterbar" style="display:none;align-items:center;gap:10px;margin-bottom:6px;font-size:12px;color:#c8cde4">
+        <span id="rk-filter-text" style="margin-right:auto"></span>
+        <button class="btn-ghost" onclick="_rkClearFilter()">Show all</button>
+      </div>
+      <div id="rk-grid" style="flex:1;min-height:0;overflow:auto;border:1px solid #2d3147;border-radius:6px;background:#0d1020;font-size:11px"></div>
+      <div style="display:flex;align-items:center;gap:10px;margin-top:8px">
+        <span id="rk-rowcount" style="font-size:12px;color:#7a8099;margin-right:auto"></span>
+        <span id="rk-pager" style="display:none;align-items:center;gap:4px;font-size:12px;color:#c0c4d4"></span>
+        <span id="rk-export-msg" style="font-size:12px;color:#e05560"></span>
+        <button class="btn-ghost" onclick="hideRankingResults()" title="Hide the results and return to the graph; the 'Ranking results' button brings them back">Hide</button>
+        <button class="btn-ghost" onclick="closeRankingResults()">Close</button>
+        <button class="btn-primary" id="rk-export-btn" onclick="exportRankingExcel()">Export to Excel</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- SQL2Cypher modal: a Postgres query on reference / node -> the matching relations / nodes in Neo4j -->
+  <div id="s2c-modal" class="modal-backdrop" style="display:none">
+    <div class="modal-box" style="width:1100px;max-width:95vw" onclick="event.stopPropagation()">
+      <h3>SQL2Cypher</h3>
+      <p style="font-size:11px;color:#7a8099;margin:-4px 0 8px">
+        Write a Postgres query that selects rows of
+        <code style="background:#1a1f33;padding:1px 5px;border-radius:3px;color:#8899cc">reference</code> or
+        <code style="background:#1a1f33;padding:1px 5px;border-radius:3px;color:#8899cc">node</code>
+        and includes the <code style="background:#1a1f33;padding:1px 5px;border-radius:3px;color:#8899cc">id</code> column.
+        The query is run, then the relations with <b>RelationID = reference.id</b> (or the nodes with <b>NodeID = node.id</b>) are loaded from Neo4j into the graph.
+      </p>
+      <textarea id="s2c-input" rows="6" placeholder="SELECT id FROM reference WHERE title ILIKE '%lipid droplet%' LIMIT 100" style="width:100%;box-sizing:border-box;padding:8px 10px;background:#12151f;color:#e0e0e0;border:1px solid #2d3147;border-radius:6px;font-family:'Courier New',monospace;font-size:12px;resize:vertical;outline:none;margin-bottom:10px"></textarea>
+      <div style="display:flex;gap:18px;align-items:center;flex-wrap:wrap;font-size:12px;color:#c0c4d4;margin-bottom:8px">
+        <label style="margin:0;display:flex;align-items:center;gap:6px;cursor:pointer" title="Relations merged by Curate keep several RelationIDs in a list; finding them scans all relations, which is slow on a large database">
+          <input type="checkbox" id="s2c-lists" checked style="width:auto;margin:0"> also match merged relations (RelationID stored as a list — slower)
+        </label>
+      </div>
+      <div id="s2c-status" style="min-height:18px;font-size:12px"></div>
+      <div class="modal-actions" style="margin-top:12px">
+        <button class="btn-ghost" onclick="document.getElementById('s2c-modal').style.display='none'">Close</button>
+        <button class="btn-primary" id="s2c-run-btn" onclick="runSql2Cypher()">▶ Run</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- SQL2Cypher: asks whether to go on with the Cypher query after the SQL query has run -->
+  <div id="s2c-confirm-modal" class="modal-backdrop" style="display:none;z-index:2100">
+    <div class="modal-box" style="width:460px;max-width:95vw" onclick="event.stopPropagation()">
+      <h3>SQL2Cypher</h3>
+      <p id="s2c-confirm-msg" style="font-size:13px;color:#c0c4d4;margin:4px 0 6px"></p>
+      <div class="modal-actions" style="margin-top:14px">
+        <button class="btn-ghost" onclick="_s2cConfirmChoice(false)">Cancel</button>
+        <button class="btn-primary" id="s2c-confirm-yes" onclick="_s2cConfirmChoice(true)">Yes</button>
       </div>
     </div>
   </div>
@@ -2306,6 +2467,7 @@
 <script src="/vendor/d3.min.js"></script>
 <script src="/vendor/d3-sankey.min.js"></script>
 <script src="/lib/relation-id.js"></script>
+<script src="/lib/graph-format.js"></script>
 <script src="app.js"></script>
 <script src="../agentic_ai_block.js"></script>
 
