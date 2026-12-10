@@ -397,6 +397,17 @@ let relationRows  = [];      // rows for Relation view (one per edge, no Postgre
 let nodeRows      = [];      // rows for Node view (one per node)
 
 // ─── Constants ────────────────────────────────────────────────────────────────
+// Relation types that have no direction (drawn without an arrowhead, saved without a direction). Every other type is directed.
+const NONDIRECTIONAL_TYPES = new Set(['Binding','CellExpression','FunctionalAssociation','Metabolization','Paralog']);
+// THE rule for "is this relation drawn / edited as non-directional": an explicit `directed` property wins (RNEF in-out links
+// are directed:false; the Make nondirectional button writes directed:false), otherwise the relation type decides.
+function _isUndirected(type, props) {
+  var d = props ? props.directed : undefined;
+  if (d === false || d === 'false') return true;
+  if (d === true || d === 'true') return false;
+  return NONDIRECTIONAL_TYPES.has(type || '');
+}
+
 const DIRECT_TYPES = new Set([
   'Binding', 'DirectRegulation', 'ProtModification', 'PromoterBinding',
   'ChemicalReaction', 'miRNAeffect'
@@ -755,6 +766,14 @@ function showApp() {
   document.getElementById('login-screen').style.display = 'none';
   document.getElementById('app').style.display = 'flex';
   document.getElementById('current-user-label').textContent = currentUser;
+  _startKeepAlive();
+  if (_sqlRestoreUser && _sqlRestoreUser === currentUser && currentRole === 'admin') {
+    document.getElementById('sql-modal').style.display = 'flex';   // SQL dialog with its query and results, as it was when the login ended
+  } else {
+    var _sqlRes = document.getElementById('sql-results');          // another user signed in: never show the previous user's results
+    if (_sqlRes) _sqlRes.innerHTML = '';
+  }
+  _sqlRestoreUser = null;
   refreshCurrentDbLabel();
   // "My Connection" (personal Neo4j/Postgres credentials) is available to all roles
   document.getElementById('settings-db-section').style.display = '';
@@ -813,9 +832,59 @@ function showApp() {
   tabs = [{ id: Date.now(), name: 'Pathway 1', snapshot: emptyTabSnapshot(), dirty: false }];
   activeTabIdx = 0;
   renderTabBar();
+
+  // The same user signs in again after the login ended: bring back the graph and all tabs they had
+  if (_tabsRestore && _tabsRestore.user === currentUser && _tabsRestore.tabs.length) {
+    try {
+      tabs = _tabsRestore.tabs;
+      tabs.forEach(function (t) { t.running = false; });   // queries that were running were lost with the login
+      activeTabIdx = Math.min(_tabsRestore.activeTabIdx, tabs.length - 1);
+      renderTabBar();
+      applyTabState(tabs[activeTabIdx].snapshot);
+    } catch (e) {
+      console.error('Could not restore the tabs after sign-in:', e);
+      tabs = [{ id: Date.now(), name: 'Pathway 1', snapshot: emptyTabSnapshot(), dirty: false }];
+      activeTabIdx = 0;
+      renderTabBar();
+    }
+  }
+  _tabsRestore = null;
 }
 
+// While the app is open, ping the server every 20 min so an unattended tab (e.g. a long SQL query still running or its
+// results on screen) keeps its login: the server renews the token on every authenticated request (X-Auth-Token, swapped in
+// by api()). The login then only ends after 12 h with the tab closed / the computer asleep, or on Sign Out.
+var _keepAliveTimer = null;
+function _startKeepAlive() {
+  if (_keepAliveTimer) clearInterval(_keepAliveTimer);
+  _keepAliveTimer = setInterval(function () {
+    if (authToken) api('/api/auth/keepalive', null, 'GET').catch(function () { /* a real 401 already logged out in api() */ });
+  }, 20 * 60 * 1000);
+}
+function _stopKeepAlive() { if (_keepAliveTimer) { clearInterval(_keepAliveTimer); _keepAliveTimer = null; } }
+
+// If the login ends (expiry) while the Postgres SQL Query dialog is open, it is reopened with its query and results as soon as
+// the SAME user signs in again; the results stay in the page (only hidden), nothing has to be re-run.
+var _sqlRestoreUser = null;
+
+// Same for the graph and the tabs (Cypher results, pathways): kept in memory when the login ends and put back, tab by tab,
+// when the SAME user signs in again. Only the first logout() call of a burst counts (several requests can fail with 401 at
+// once; the later calls find nobody logged in and must not overwrite what was saved).
+var _tabsRestore = null;
+
 function logout() {
+  if (currentUser) {
+    var _sqlModal = document.getElementById('sql-modal');
+    _sqlRestoreUser = (_sqlModal && _sqlModal.style.display !== 'none') ? currentUser : null;
+    _tabsRestore = null;
+    try {
+      if (tabs && tabs.length && tabs[activeTabIdx]) {
+        tabs[activeTabIdx].snapshot = captureTabState();   // the live graph is not in its snapshot until now
+        _tabsRestore = { user: currentUser, tabs: tabs, activeTabIdx: activeTabIdx };
+      }
+    } catch (e) { _tabsRestore = null; }
+  }
+  _stopKeepAlive();
   _setCurrentDbLabel('');
   authToken = null; currentUser = null; currentRole = null;
   sessionStorage.clear();
@@ -1589,6 +1658,33 @@ function _invalidateSchemaCache() {
   _allSources = [];
   _renderSourceFilterBanner();
   _loadSources(); // repopulate globals for new connection
+}
+
+// Database -> Reload schema: the schema (labels, relation types, property keys) is cached on the server
+// (statistics_cache.json); this drops that cache and reads it from the database again.
+async function reloadDatabaseSchema() {
+  var note = document.createElement('div');
+  note.style.cssText = 'position:fixed;right:20px;bottom:20px;z-index:99999;background:#252a40;border:1px solid #3a3f55;' +
+                       'border-radius:6px;padding:10px 16px;color:#e0e0e0;font-size:13px;box-shadow:0 4px 14px rgba(0,0,0,.5)';
+  note.textContent = 'Reloading database schema…';
+  document.body.appendChild(note);
+  try {
+    var d = await api('/api/graph/schema/reload', {});
+    if (d && d.labels) {
+      _schemaCache = d;
+      _rc.relTypes = [];
+      _rc.propKeys = [];
+      _applySchemaToRc(d);
+      note.textContent = 'Schema reloaded: ' + d.labels.length + ' labels, ' + d.relTypes.length +
+                         ' relation types, ' + d.propKeys.length + ' property keys.';
+    } else {
+      note.textContent = 'Schema reload returned no data.';
+    }
+  } catch (e) {
+    note.style.borderColor = '#ff6b6b';
+    note.textContent = 'Schema reload failed: ' + e.message;
+  }
+  setTimeout(function() { note.remove(); }, 5000);
 }
 
 function _acShow(items, ta) {
@@ -2785,6 +2881,168 @@ function showSankeyAsGraph() {
   renderGraph(filteredData);
 }
 
+// ─── Database → SQL2Cypher ────────────────────────────────────────────────────
+// A Postgres query on reference / node -> the Neo4j relations with RelationID = reference.id, or the nodes with
+// NodeID = node.id. The generated Cypher is put into the Cypher editor and run like any other query.
+var S2C_MAX_IDS = 10000;   // more ids than this would make the Cypher text unreasonably large
+
+function openSql2CypherDialog() {
+  document.getElementById('s2c-modal').style.display = 'flex';
+  setTimeout(function() { document.getElementById('s2c-input').focus(); }, 50);
+}
+
+// Yes / Cancel dialog shown after the SQL query has run; resolves to true (Yes) or false (Cancel)
+var _s2cConfirmResolve = null;
+function _s2cConfirm(message) {
+  return new Promise(function(resolve) {
+    _s2cConfirmResolve = resolve;
+    document.getElementById('s2c-confirm-msg').textContent = message;
+    document.getElementById('s2c-confirm-modal').style.display = 'flex';
+    setTimeout(function() { var b = document.getElementById('s2c-confirm-yes'); if (b) b.focus(); }, 30);
+  });
+}
+function _s2cConfirmChoice(yes) {
+  document.getElementById('s2c-confirm-modal').style.display = 'none';
+  if (_s2cConfirmResolve) { var r = _s2cConfirmResolve; _s2cConfirmResolve = null; r(yes); }
+}
+
+function _s2cStatus(text, kind) {
+  var el = document.getElementById('s2c-status');
+  el.style.color = kind === 'error' ? '#e05560' : (kind === 'ok' ? '#4caf50' : '#8fb8ff');
+  el.textContent = text || '';
+}
+
+// SQL text with the contents of '...' literals blanked out (same length), so keywords inside strings are never matched
+function _s2cBlankStrings(sql) {
+  return sql.replace(/'(?:[^']|'')*'/g, function(m) { return "'" + new Array(m.length - 1).join('x') + "'"; });
+}
+
+// Which of the tables reference / node the query reads (FROM / JOIN), and the aliases used for them:
+// { tables: {reference: true, node: true}, alias: {r: 'reference', n: 'node', reference: 'reference', ...} }
+function _s2cTables(sql) {
+  var s = _s2cBlankStrings(sql);
+  // the optional alias must not be a SQL keyword (WHERE, JOIN, ...); a keyword is not consumed, so "JOIN x JOIN y" still finds y
+  var re = /\b(?:from|join)\s+(?:"?\w+"?\s*\.\s*)?"?(\w+)"?(?:\s+(?:as\s+)?(?!(?:where|join|inner|left|right|full|cross|on|using|group|order|limit|offset|union|except|intersect|having|natural|lateral|window|returning|fetch|for)\b)"?(\w+)"?)?/ig;
+  var KW = /^$/;
+  var info = { tables: {}, alias: { reference: 'reference', node: 'node' } }, m;   // "reference.id" / "node.id" are always understood
+  while ((m = re.exec(s))) {
+    var t = m[1].toLowerCase();
+    if (t !== 'reference' && t !== 'node') continue;
+    info.tables[t] = true;
+    info.alias[t] = t;
+    if (m[2] && !KW.test(m[2])) info.alias[m[2].toLowerCase()] = t;
+  }
+  return info;
+}
+
+// The comma-separated items of the first SELECT list (top level only), or null when the query is not a plain SELECT ... FROM
+function _s2cSelectItems(sql) {
+  if (/^\s*with\b/i.test(sql)) return null;           // WITH ... : the first SELECT is not the one that returns the result
+  var s = _s2cBlankStrings(sql);
+  var m = /\bselect\b(\s+distinct\b)?/i.exec(s);
+  if (!m) return null;
+  var start = m.index + m[0].length, depth = 0, items = [], cur = start, i, found = false;
+  for (i = start; i < s.length; i++) {
+    var ch = s.charAt(i);
+    if (ch === '(') depth++;
+    else if (ch === ')') depth--;
+    else if (depth === 0 && ch === ',') { items.push(sql.slice(cur, i)); cur = i + 1; }
+    else if (depth === 0 && s.substr(i, 4).toLowerCase() === 'from' && !/\w/.test(s.charAt(i - 1) || ' ') && !/\w/.test(s.charAt(i + 4) || ' ')) { found = true; break; }
+  }
+  if (!found) return null;
+  items.push(sql.slice(cur, i));
+  return items.map(function(x) { return x.trim(); });
+}
+
+// Which table each "id" column of the result is: [{ index, table: 'reference' | 'node' | null }]. null = cannot tell.
+function _s2cIdColumns(sql, fields) {
+  var info = _s2cTables(sql);
+  var tbls = Object.keys(info.tables);
+  var items = _s2cSelectItems(sql);
+  var aligned = items && items.length === fields.length;   // one select item per result column (no *)
+  var out = [];
+  fields.forEach(function(f, i) {
+    if (String(f).toLowerCase() !== 'id') return;
+    var table = null;
+    if (aligned) {
+      var mm = /^(?:"?(\w+)"?\s*\.\s*)?"?id"?(?:\s|$)/i.exec(items[i]);
+      if (mm && mm[1]) table = info.alias[mm[1].toLowerCase()] || null;   // reference.id / r.id / n.id
+      else if (mm && tbls.length === 1) table = tbls[0];
+    } else if (tbls.length === 1) {
+      table = tbls[0];
+    }
+    out.push({ index: i, table: table });
+  });
+  return out;
+}
+
+async function runSql2Cypher() {
+  var sql = document.getElementById('s2c-input').value.trim();
+  if (!sql) { _s2cStatus('Enter a SQL query.', 'error'); return; }
+  var btn = document.getElementById('s2c-run-btn');
+  btn.disabled = true;
+  _s2cStatus('Running the SQL query…');
+  try {
+    var data = await api('/api/sql-query', { sql: sql, asArrays: true });   // rows as arrays: two columns can both be called "id"
+    var fields = data.fields || [];
+    var idCols = _s2cIdColumns(sql, fields);
+    if (!idCols.length) {
+      _s2cStatus('Query must select values from "id" column to find nodes and relation in Neo4j', 'error');
+      return;
+    }
+    if (!data.rows || !data.rows.length) { _s2cStatus('The SQL query returned no rows.', 'error'); return; }
+    if (idCols.some(function(c) { return !c.table; })) {
+      _s2cStatus('Cannot tell which "id" is reference.id and which is node.id — select them as reference.id / node.id from the reference or node table.', 'error');
+      return;
+    }
+
+    // distinct ids per table: reference.id -> RelationID, node.id -> NodeID
+    var idsOf = { reference: [], node: [] }, seen = { reference: {}, node: {} };
+    idCols.forEach(function(c) {
+      data.rows.forEach(function(row) {
+        var s = String(row[c.index]);                 // a Postgres bigint arrives as a string: no precision is lost
+        if (/^-?\d+$/.test(s) && !seen[c.table][s]) { seen[c.table][s] = true; idsOf[c.table].push(s); }
+      });
+    });
+    if (!idsOf.reference.length && !idsOf.node.length) { _s2cStatus('The "id" column holds no integer values.', 'error'); return; }
+
+    var note = '';
+    ['reference', 'node'].forEach(function(t) {
+      if (idsOf[t].length > S2C_MAX_IDS) { idsOf[t] = idsOf[t].slice(0, S2C_MAX_IDS); note = ' (only the first ' + S2C_MAX_IDS.toLocaleString() + ' ids of a table are used)'; }
+    });
+    var nRel = idsOf.reference.length, nNode = idsOf.node.length;
+    var found = [];
+    if (nRel)  found.push(nRel.toLocaleString()  + (nRel  === 1 ? ' relation' : ' relations'));
+    if (nNode) found.push(nNode.toLocaleString() + (nNode === 1 ? ' node' : ' nodes'));
+    var foundTxt = found.join(' and ');
+    var go = await _s2cConfirm('SQL query found ' + foundTxt + note + '.  Do you want to proceed with cypher query?');
+    if (!go) { _s2cStatus('Cancelled. ' + foundTxt + ' found by the SQL query.'); return; }
+
+    // bare integers: RelationID / NodeID are integers in Neo4j, a quoted string would match nothing
+    var parts = [];
+    if (nRel) {
+      var rl = '[' + idsOf.reference.join(', ') + ']';
+      parts.push('MATCH (a)-[r]->(b)\nWHERE r.RelationID IN ' + rl + '\nRETURN a, r, b');
+      if (document.getElementById('s2c-lists').checked) {
+        // relations merged by Curate: their RelationID is a list holding the ids of the relations that were merged
+        parts.push('MATCH (a)-[r]->(b)\nWHERE r.RelationID IS :: LIST<INTEGER> AND any(x IN r.RelationID WHERE x IN ' + rl + ')\nRETURN a, r, b');
+      }
+    }
+    if (nNode) {
+      var nl = '[' + idsOf.node.join(', ') + ']';
+      parts.push('MATCH (a)\nWHERE a.NodeID IN ' + nl + '\nOPTIONAL MATCH (a)-[r]-(b)\nWHERE b.NodeID IN ' + nl + '\nRETURN a, r, b');
+    }
+    setCypherQuery(parts.join('\nUNION\n'));
+    _s2cStatus(foundTxt + ' — loading from Neo4j…', 'ok');
+    document.getElementById('s2c-modal').style.display = 'none';
+    await runQuery(false);
+  } catch (err) {
+    _s2cStatus(err.message || String(err), 'error');
+  } finally {
+    btn.disabled = false;
+  }
+}
+
 function closeSqlModal(e) {
   if (e.target === document.getElementById('sql-modal'))
     document.getElementById('sql-modal').style.display = 'none';
@@ -2898,6 +3156,928 @@ function _renderStatBySource(d) {
       + '</tr>';
   });
   return html + '</tbody></table>';
+}
+
+// ─── Ranking menu ──────────────────────────────────────────────────────────────────────────────────────────────────
+// To add a ranking tool: add an entry here ({ id, label, items: [{ label, open }] }) - the menu is built from this list:
+// one menu item per tool, its sub-menu holds the ways to start it.
+var RANKING_TOOLS = [
+  { id: 'indications4targets', label: 'Indications for targets', items: [
+    { label: 'New ranking (database)…', open: function() { openRankingIndications(); } },
+    { label: 'Open saved results (file)…', open: function() { openSavedRankings(); } }
+  ] }
+];
+function _renderRankingMenu() {
+  var box = document.getElementById('ranking-menu-items');
+  if (!box) return;
+  box.innerHTML = '';
+  RANKING_TOOLS.forEach(function(t) {
+    var item = document.createElement('div');
+    item.className = 'menu-item has-sub';
+    item.appendChild(document.createTextNode(t.label));
+    var sub = document.createElement('div');
+    sub.className = 'menu-submenu';
+    (t.items || []).forEach(function(it) {
+      var si = document.createElement('div');
+      si.className = 'menu-item';
+      si.textContent = it.label;
+      si.addEventListener('click', function(e) { e.stopPropagation(); closeMenus(); it.open(); });
+      sub.appendChild(si);
+    });
+    item.appendChild(sub);
+    box.appendChild(item);
+  });
+}
+if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', _renderRankingMenu);
+else _renderRankingMenu();
+
+// ─── Ranking → Indications for targets ─────────────────────────────────────────────────────────────────────────────
+// The dialog fields are the keys of targets_config.json; their defaults are read from that file (GET /api/ranking/config)
+// every time the dialog opens. Run: validate -> check the target names in the database ("M out of N targets found") ->
+// background run on the server (POST .../start, polled with GET .../progress) -> results window, one tab per DataFrame.
+var RK_MAX_TARGETS = 10;
+var _rk = { cols: {}, polling: null, since: 0, running: false, sheets: [], active: null, data: {}, sort: {}, shown: 0, support: null, filter: {} };
+
+function _rkSplit(text) {   // "a, b;c\nd" -> ['a','b','c','d'] (trimmed, no blanks, no duplicates; first spelling kept)
+  var out = [], seen = {};
+  String(text || '').split(/[\n\r,;]+/).forEach(function(s) {
+    s = s.trim();
+    if (s && !seen[s.toLowerCase()]) { seen[s.toLowerCase()] = true; out.push(s); }
+  });
+  return out;
+}
+
+// Returns the targets_config for the current form values, or null; shows the messages of the invalid fields.
+function _rkValidate() {
+  var ok = true;
+  var rows = _rkRows(), targets = [], seenT = {}, msg = '', weighted = false, partnered = false;
+  rows.forEach(function(r) {
+    r.nameEl.style.borderColor = ''; r.weightEl.style.borderColor = '';
+    var n = r.nameEl.value.trim();
+    if (!n) { if (r.partnersEl.value.trim() || r.weightEl.value.trim()) { r.nameEl.style.borderColor = '#e05560'; if (!msg) msg = 'Enter the target name in every row that has partners or a weight.'; } return; }
+    if (/[,;\n]/.test(n)) { r.nameEl.style.borderColor = '#e05560'; if (!msg) msg = 'Each "target name" box takes exactly one name. Use "+" to add more targets.'; return; }
+    if (seenT[n.toLowerCase()]) { r.nameEl.style.borderColor = '#e05560'; if (!msg) msg = 'Target "' + n + '" is entered twice.'; return; }
+    seenT[n.toLowerCase()] = true;
+    var w = r.weightEl.value.trim();
+    if (w !== '') {
+      var wn = Number(w);
+      if (!isFinite(wn) || wn < 0 || wn > 1) { r.weightEl.style.borderColor = '#e05560'; if (!msg) msg = 'Weight must be a number from 0 to 1.'; }
+      weighted = true;
+    }
+    if (_rkSplit(r.partnersEl.value).length) partnered = true;
+    targets.push({ name: n, weight: w === '' ? null : Number(w), partners: _rkSplit(r.partnersEl.value) });
+  });
+  if (!msg && !targets.length) msg = 'Enter at least one target.';
+  else if (!msg && targets.length > RK_MAX_TARGETS) msg = 'Enter at most ' + RK_MAX_TARGETS + ' targets.';
+  if (msg) ok = false;
+  document.getElementById('rk-targets-msg').textContent = msg || (targets.length + (targets.length === 1 ? ' target' : ' targets'));
+  document.getElementById('rk-targets-msg').style.color = msg ? '#e05560' : '#7a8099';
+  document.getElementById('rk-add-row').disabled = rows.length >= RK_MAX_TARGETS;
+
+  var types = _rkSplit(document.getElementById('rk-indication-types').value);
+  var tmsg = types.length ? '' : 'Enter at least one indication type.';
+  document.getElementById('rk-types-msg').textContent = tmsg;
+  document.getElementById('rk-indication-types').style.borderColor = tmsg ? '#e05560' : '';
+  if (tmsg) ok = false;
+
+  var mp = document.getElementById('rk-max-parent').value.trim();
+  var pmsg = /^\d+$/.test(mp) ? '' : 'Max number of descendants must be an integer ≥ 0.';
+  document.getElementById('rk-parent-msg').textContent = pmsg;
+  document.getElementById('rk-max-parent').style.borderColor = pmsg ? '#e05560' : '';
+  if (pmsg) ok = false;
+
+  document.getElementById('rk-run-btn').disabled = !ok || _rk.running;
+  if (!ok) return null;
+  // keys exactly as in targets_config.json; empty optional fields are an empty list / string, as in the file
+  var names = targets.map(function(t) { return t.name; });
+  var cfg = {
+    targets: names,
+    indication_types: types,
+    add_biomarker_indications: document.getElementById('rk-biomarker').checked,
+    add_modulators_indications: document.getElementById('rk-modulators').checked,
+    add_cells_indications: document.getElementById('rk-cells').checked,
+    add_bibliography: document.getElementById('rk-bibliography').checked,
+    mode_of_action: parseInt(document.getElementById('rk-moa').value, 10),   // antagonist -1, agonist 1
+    max_ontology_parent: parseInt(mp, 10)
+  };
+  if (weighted) {                                  // {target_name: weight}; a blank weight counts as 1
+    cfg.target_names = {};
+    targets.forEach(function(t) { cfg.target_names[t.name] = t.weight === null ? 1 : t.weight; });
+  } else cfg.target_names = names.slice();
+  if (partnered) {                                 // {target_name: {'target_partner': [partner names]}}; empty list when the box is empty
+    cfg.partners = {};
+    targets.forEach(function(t) { cfg.partners[t.name] = { target_partner: t.partners }; });
+  } else cfg.max_number_partners = parseInt(document.getElementById('rk-max-partners').value, 10);
+  return cfg;
+}
+
+var _rkRowId = 0;
+function _rkRows() {
+  return Array.prototype.map.call(document.getElementById('rk-target-rows').children, function(div) {
+    return { div: div, nameEl: div.querySelector('.rk-t-name'), partnersEl: div.querySelector('.rk-t-partners'), weightEl: div.querySelector('.rk-t-weight') };
+  });
+}
+function _rkAddRow(name, partners, weight) {
+  var host = document.getElementById('rk-target-rows');
+  if (host.children.length >= RK_MAX_TARGETS) return;
+  var div = document.createElement('div');
+  div.style.cssText = 'display:flex;gap:6px;margin-bottom:4px;align-items:center';
+  var st = 'padding:6px 8px;background:#12151f;color:#e0e0e0;border:1px solid #2d3147;border-radius:6px;font-size:12px;outline:none;box-sizing:border-box;margin:0;';
+  div.innerHTML = '<input type="text" class="rk-t-name" placeholder="target name" autocomplete="off" style="' + st + 'flex:2;min-width:0">' +
+    '<input type="text" class="rk-t-partners" placeholder="partners (comma-separated)" autocomplete="off" style="' + st + 'flex:3;min-width:0">' +
+    '<input type="number" class="rk-t-weight" placeholder="weight" min="0" max="1" step="any" style="' + st + 'width:78px">' +
+    '<button type="button" class="btn-ghost rk-t-del" title="Remove this row" style="padding:2px 8px">×</button>';
+  div.querySelector('.rk-t-name').value = name || '';
+  div.querySelector('.rk-t-partners').value = partners || '';
+  div.querySelector('.rk-t-weight').value = (weight === undefined || weight === null) ? '' : weight;
+  Array.prototype.forEach.call(div.querySelectorAll('input'), function(el) { el.oninput = _rkValidate; });
+  div.querySelector('.rk-t-del').onclick = function() {
+    if (host.children.length > 1) { div.remove(); } else { div.querySelectorAll('input').forEach(function(el) { el.value = ''; }); }
+    _rkValidate();
+  };
+  host.appendChild(div);
+  if (name === undefined) div.querySelector('.rk-t-name').focus();
+  _rkValidate();
+}
+
+function _rkShowError(text) {
+  var el = document.getElementById('rk-error');
+  el.textContent = text || '';
+  el.style.display = text ? '' : 'none';
+}
+
+function _rkSetRunning(running) {
+  _rk.running = running;
+  document.getElementById('rk-form').style.opacity = running ? '0.5' : '';
+  document.getElementById('rk-form').style.pointerEvents = running ? 'none' : '';
+  document.getElementById('rk-progress').style.display = running ? '' : 'none';
+  document.getElementById('rk-stop-btn').style.display = running ? '' : 'none';
+  document.getElementById('rk-cancel-btn').textContent = running ? 'Hide' : 'Cancel';
+  document.getElementById('rk-run-btn').disabled = running;
+}
+
+async function openRankingIndications() {
+  document.getElementById('rk-modal').style.display = 'flex';
+  _rkShowError('');
+  if (_rk.polling) return;                       // a run is in progress: the dialog just shows it
+  try {                                          // a run that is still running (or finished) on the server
+    var p = await api('/api/ranking/indications/progress?since=0', null, 'GET');
+    if (p.running) { _rk.since = 0; document.getElementById('rk-messages').textContent = ''; _rkSetRunning(true); _rkPoll(); return; }
+  } catch (e) { /* no job: show the form */ }
+  _rkSetRunning(false);
+  var d = {};
+  try { d = await api('/api/ranking/config', null, 'GET'); }
+  catch (e) { _rkShowError('Could not read targets_config.json: ' + e.message); }
+  document.getElementById('rk-indication-types').value = (d.indication_types || []).join(', ');
+  document.getElementById('rk-bibliography').checked = !!d.add_bibliography;
+  _rkLoadPredict(d);
+  document.getElementById('rk-max-parent').value = (d.max_ontology_parent !== undefined && d.max_ontology_parent !== null) ? d.max_ontology_parent : 10;
+  document.getElementById('rk-moa').value = '-1';
+  var host = document.getElementById('rk-target-rows');
+  if (!host.children.length) _rkAddRow('', '', null);   // keeps what the user typed when the dialog is reopened
+  _rkValidate();
+  var f = host.querySelector('.rk-t-name'); if (f) f.focus();
+}
+
+var _RK_PREDICT = [   // checkbox id, targets_config key, default (when nothing is saved and the config file has no value)
+  ['rk-biomarker', 'add_biomarker_indications', true],
+  ['rk-modulators', 'add_modulators_indications', false],
+  ['rk-cells', 'add_cells_indications', false]
+];
+function _rkLoadPredict(d) {
+  _RK_PREDICT.forEach(function(p) {
+    var saved = null;
+    try { saved = localStorage.getItem('rk-pref-' + p[1]); } catch (e) {}
+    document.getElementById(p[0]).checked = saved !== null ? saved === 'true' : p[2];
+  });
+}
+function _rkSavePredict() {
+  _RK_PREDICT.forEach(function(p) {
+    try { localStorage.setItem('rk-pref-' + p[1], document.getElementById(p[0]).checked ? 'true' : 'false'); } catch (e) {}
+  });
+}
+
+function closeRankingDialog() {
+  document.getElementById('rk-modal').style.display = 'none';   // a running job keeps running; reopen the dialog to see it
+}
+
+var _rkConfirmResolve = null;
+function _rkConfirm(msg, matches) {
+  return new Promise(function(resolve) {
+    document.getElementById('rk-confirm-msg').textContent = msg;
+    // one row per search string: "search string" - "found node name" (not found in red)
+    var tb = document.getElementById('rk-confirm-table');
+    if (matches && matches.length) {
+      var td = 'padding:3px 10px;border-bottom:1px solid #1e2340;vertical-align:top';
+      tb.innerHTML = '<table style="border-collapse:collapse;font-size:12px;color:#c8cde4;width:100%"><thead><tr style="color:#8899cc;text-align:left">' +
+        '<th style="' + td + '">Search string</th><th style="' + td + '">Found node name</th></tr></thead><tbody>' +
+        matches.map(function(m) {
+          var f = (m.found || []).length ? escHtml(m.found.join(', ')) : '<span style="color:#e05560">not found</span>';
+          return '<tr><td style="' + td + '">' + escHtml(m.search) + '</td><td style="' + td + '">' + f + '</td></tr>';
+        }).join('') + '</tbody></table>';
+    } else tb.innerHTML = '';
+    document.getElementById('rk-confirm-modal').style.display = 'flex';
+    _rkConfirmResolve = resolve;
+  });
+}
+function _rkConfirmChoice(yes) {
+  document.getElementById('rk-confirm-modal').style.display = 'none';
+  if (_rkConfirmResolve) { var r = _rkConfirmResolve; _rkConfirmResolve = null; r(yes); }
+}
+
+async function runRankingIndications() {
+  var cfg = _rkValidate();
+  if (!cfg) return;
+  _rkShowError('');
+  var btn = document.getElementById('rk-run-btn');
+  btn.disabled = true;
+  try {
+    btn.textContent = 'Checking targets…';
+    var chk = await api('/api/ranking/indications/check', { targets: cfg.targets });
+    btn.textContent = '▶ Run';
+    if (!chk.found.length) {
+      _rkShowError('None of the ' + chk.total + ' target' + (chk.total === 1 ? '' : 's') + ' was found in the database: ' + chk.missing.join(', ') + '.');
+      return;
+    }
+    var q = chk.found.length + ' out of ' + chk.total + ' targets found.';
+    // the names that were not found are listed in the table below the question
+    if (!await _rkConfirm(q + '  Do you want to proceed?', chk.matches)) return;
+    cfg.targets = chk.found;                       // only the targets that exist
+    await api('/api/ranking/indications/start', { targets_config: cfg });
+    _rk.since = 0;
+    document.getElementById('rk-messages').textContent = '';
+    _rkSetRunning(true);
+    _rkPoll();
+  } catch (e) {
+    _rkShowError(e.message);
+  } finally {
+    btn.textContent = '▶ Run';
+    if (!_rk.running) _rkValidate();
+  }
+}
+
+function _rkPoll() {
+  if (_rk.polling) return;
+  var tick = async function() {
+    var p;
+    try { p = await api('/api/ranking/indications/progress?since=' + _rk.since, null, 'GET'); }
+    catch (e) { _rk.polling = setTimeout(tick, 4000); return; }   // a brief network error must not end the poll
+    _rk.polling = null;
+    if (p.noJob) { _rkSetRunning(false); return; }
+    var pre = document.getElementById('rk-messages');
+    if (p.messages && p.messages.length) {
+      var atBottom = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 20;
+      pre.textContent += (pre.textContent ? '\n' : '') + p.messages.join('\n');
+      if (atBottom) pre.scrollTop = pre.scrollHeight;
+      _rk.since = p.next;
+    }
+    var secs = Math.round(((p.endedAt || Date.now()) - p.startedAt) / 1000);
+    var last = p.messages && p.messages.length ? p.messages[p.messages.length - 1] : '';
+    document.getElementById('rk-status').textContent = 'Ranking ' + (p.targets || []).join(', ') + ' — ' + Math.floor(secs / 60) + ' min ' + (secs % 60) + ' s' + (last ? ' — ' + last.slice(0, 110) : '');
+    if (p.running) { _rk.polling = setTimeout(tick, 1500); return; }
+    _rkSetRunning(false);
+    if (p.error) {
+      var info = p.errorInfo || {};
+      var txt = p.error + (info.targets && info.targets.length && p.error.indexOf(info.targets[0]) < 0 ? ' Targets: ' + info.targets.join(', ') + '.' : '');
+      _rkShowError(txt + (p.logFile ? '  (log: logs/ranking_logs/' + p.logFile + ')' : ''));
+      return;
+    }
+    closeRankingDialog();
+    _rkOpenResults(p);
+  };
+  _rk.polling = setTimeout(tick, 300);
+}
+
+async function stopRankingRun() {
+  try { await api('/api/ranking/indications/stop', {}); } catch (e) { _rkShowError(e.message); }
+}
+
+// ── results window ──
+function _rkOpenResults(p) {
+  _rk.sheets = p.sheets || [];
+  _rk.data = {}; _rk.cols = {}; _rk.sort = {}; _rk.active = null; _rk.filter = {}; _rk.support = null; _rk.page = {}; _rk.widths = {};
+  // which RefCount columns have the relations behind their cells (graph.json of the run)
+  api('/api/ranking/indications/support', null, 'GET').then(function(sp) { _rk.support = sp; }).catch(function() { _rk.support = {}; });
+  var secs = Math.round(((p.endedAt || Date.now()) - p.startedAt) / 1000);
+  var moaWord = p.moa === 1 ? ' agonist' : p.moa === -1 ? ' antagonist' : '';
+  var titleEl = document.getElementById('rk-results-title');
+  titleEl.textContent = 'Indications for ' + (p.targets || []).join(', ') + moaWord;
+  titleEl.title = 'Finished in ' + Math.floor(secs / 60) + ' min ' + (secs % 60) + ' s';
+  document.getElementById('rk-export-msg').textContent = '';
+  _rk.sheets = _rkOrderSheets(_rk.sheets);
+  _rkBuildTabs();
+  document.getElementById('rk-results-modal').style.display = 'flex';
+  if (_rk.sheets.length) _rkSelectTab(_rk.sheets[0].name);
+}
+
+// default tab order; the user's drag-and-drop order is kept in the browser (rk-tabs)
+var _RK_TAB_ORDER = ['indications', 'toxicities', 'possibilities', 'indications_snippets', 'toxicities_snippets', 'indication references', 'toxicity references'];
+function _rkOrderSheets(sheets) {
+  var saved = [];
+  try { saved = JSON.parse(localStorage.getItem('rk-tabs') || '[]'); } catch (e) {}
+  var rank = function(s) {
+    var k = saved.indexOf(s.name);
+    if (k >= 0) return [0, k];
+    var d = _RK_TAB_ORDER.indexOf(_rkTabLabel(s.name));
+    return [1, d >= 0 ? d : 999];
+  };
+  return sheets.map(function(s, i) { return { s: s, r: rank(s), i: i }; })
+    .sort(function(a, b) { return (a.r[0] - b.r[0]) || (a.r[1] - b.r[1]) || (a.i - b.i); })
+    .map(function(x) { return x.s; });
+}
+function _rkBuildTabs() {
+  var tabs = document.getElementById('rk-tabs'), dragged = null;
+  tabs.innerHTML = '';
+  _rk.sheets.forEach(function(s) {
+    var b = document.createElement('button');
+    b.className = 'btn-ghost';
+    b.style.borderRadius = '4px 4px 0 0';
+    b.textContent = _rkTabLabel(s.name);            // the Excel sheet / dictionary key stays s.name
+    b.dataset.sheet = s.name;
+    b.title = s.rows + ' rows (drag to change the order of the tabs)';
+    b.draggable = true;
+    b.addEventListener('click', function() { _rkSelectTab(s.name); });
+    b.addEventListener('dragstart', function(e) { dragged = s.name; e.dataTransfer.effectAllowed = 'move'; try { e.dataTransfer.setData('text/plain', s.name); } catch (x) {} });
+    b.addEventListener('dragover', function(e) { if (dragged !== null) { e.preventDefault(); b.style.outline = '2px solid #4f8ef7'; } });
+    b.addEventListener('dragleave', function() { b.style.outline = ''; });
+    b.addEventListener('drop', function(e) {
+      e.preventDefault(); b.style.outline = '';
+      if (dragged === null || dragged === s.name) return;
+      var from = _rk.sheets.findIndex(function(x) { return x.name === dragged; });
+      var to = _rk.sheets.findIndex(function(x) { return x.name === s.name; });
+      _rk.sheets.splice(to, 0, _rk.sheets.splice(from, 1)[0]);   // the dragged tab takes the place of the target tab
+      dragged = null;
+      try { localStorage.setItem('rk-tabs', JSON.stringify(_rk.sheets.map(function(x) { return x.name; }))); } catch (x) {}
+      _rkBuildTabs();
+    });
+    b.addEventListener('dragend', function() { dragged = null; });
+    tabs.appendChild(b);
+  });
+  Array.prototype.forEach.call(tabs.children, function(b) { b.style.background = b.dataset.sheet === _rk.active ? '#252a40' : ''; });
+}
+
+function _rkTabLabel(name) {   // ind4antag / ind4agon -> indications, tox4antag / tox4agon -> toxicities (also for their *_snippets sheets)
+  var n = String(name);
+  var m = /^EBKGrefs4(ind|tox)4(antag|agon)$/.exec(n);   // the reference sheets
+  if (m) return m[1] === 'ind' ? 'indication references' : 'toxicity references';
+  return n.replace(/^ind4(antag|agon)/, 'indications').replace(/^tox4(antag|agon)/, 'toxicities');
+}
+
+function closeRankingResults() {
+  _rkCloseColMenu();
+  document.getElementById('rk-results-modal').style.display = 'none';
+  var b = document.getElementById('rk-back-btn'); if (b) b.remove();
+  _rkCloseCellMenu();
+}
+
+async function _rkSelectTab(name) {
+  _rk.active = name;
+  Array.prototype.forEach.call(document.getElementById('rk-tabs').children, function(b) {
+    b.style.background = b.dataset.sheet === name ? '#252a40' : '';
+  });
+  var grid = document.getElementById('rk-grid');
+  var meta = _rk.sheets.filter(function(s) { return s.name === name; })[0];
+  if (!meta || !meta.rows) {                         // an empty DataFrame keeps its tab
+    grid.innerHTML = '<div style="padding:16px;color:#7a8099;font-size:13px">No results</div>';
+    document.getElementById('rk-rowcount').textContent = '0 rows';
+    return;
+  }
+  if (!_rk.data[name]) {
+    grid.innerHTML = '<div style="padding:16px;color:#7a8099">Loading…</div>';
+    try { _rk.data[name] = await api('/api/ranking/indications/result?sheet=' + encodeURIComponent(name), null, 'GET'); }
+    catch (e) { grid.innerHTML = '<div style="padding:16px;color:#e05560">' + escHtml(e.message) + '</div>'; return; }
+    if (_rk.active !== name) return;                 // another tab was clicked meanwhile
+  }
+  _rkRenderGrid();
+}
+
+var RK_CHUNK = 300;
+var RK_PAGE = 1000;     // rows per page in every results tab
+
+function _rkShowPager() {
+  var el = document.getElementById('rk-pager');
+  if (!el) return;
+  if (_rk.pages <= 1) { el.style.display = 'none'; el.innerHTML = ''; return; }
+  el.style.display = 'flex';
+  el.innerHTML = '';
+  function btn(txt, to, title) {
+    var b = document.createElement('button');
+    b.className = 'btn-ghost'; b.textContent = txt; b.title = title; b.style.padding = '2px 9px';
+    b.disabled = to < 1 || to > _rk.pages || to === _rk.pageNo;
+    b.onclick = function() { _rkGoPage(to); };
+    el.appendChild(b);
+  }
+  btn('«', 1, 'First page'); btn('‹', _rk.pageNo - 1, 'Previous page');
+  var lab = document.createElement('span'); lab.style.cssText = 'display:inline-flex;align-items:center;gap:4px;margin:0 4px';
+  var inp = document.createElement('input');
+  inp.type = 'number'; inp.min = 1; inp.max = _rk.pages; inp.value = _rk.pageNo;
+  inp.style.cssText = 'width:60px;padding:2px 4px;margin:0;font-size:12px;text-align:center';
+  inp.onkeydown = function(e) { if (e.key === 'Enter') _rkGoPage(Math.min(Math.max(1, parseInt(inp.value, 10) || 1), _rk.pages)); };
+  lab.appendChild(document.createTextNode('Page ')); lab.appendChild(inp); lab.appendChild(document.createTextNode(' of ' + _rk.pages.toLocaleString()));
+  el.appendChild(lab);
+  btn('›', _rk.pageNo + 1, 'Next page'); btn('»', _rk.pages, 'Last page');
+}
+
+async function _rkGoPage(n) {
+  var name = _rk.active, d = _rk.data[name];
+  if (!d) return;
+  if (!d.server) { _rk.page[name] = n; _rkRenderGrid(); return; }
+  await _rkServerPage(name, n);
+}
+
+// a page of a big sheet (and of its filter, if any) from the server
+async function _rkServerPage(name, n) {
+  var f = _rk.filter[name];
+  var grid = document.getElementById('rk-grid');
+  try {
+    var r = await api('/api/ranking/indications/result?sheet=' + encodeURIComponent(name) + '&page=' + n + (f && f.id ? '&filter=' + encodeURIComponent(f.id) : '') +
+      (_rk.sort[name] ? '&sort=' + _rk.sort[name].col + '&dir=' + _rk.sort[name].dir : ''), null, 'GET');
+    if (_rk.active !== name) return;
+    _rk.data[name] = r;
+    _rkRenderGrid();
+  } catch (e) { grid.innerHTML = '<div style="padding:16px;color:#e05560">' + escHtml(e.message) + '</div>'; }
+}
+// ── column order / visibility of the results grid (kept per sheet in the browser) ──
+// _rk.cols[sheet] = { order: [column indexes], hidden: {index: true} }
+var _RK_FIRST_COLS = ['Name', 'Literature rank', 'Total Semantic refcount'];   // the ranking sheets start with these
+function _rkDefaultOrder(d) {
+  var lower = d.columns.map(function(c) { return String(c).toLowerCase(); });
+  var order = [];
+  if (lower.indexOf('literature rank') >= 0) {     // ranking sheets only (not the snippets sheets)
+    _RK_FIRST_COLS.forEach(function(n) { var k = lower.indexOf(n.toLowerCase()); if (k >= 0) order.push(k); });
+  }
+  d.columns.forEach(function(c, i) { if (order.indexOf(i) < 0) order.push(i); });
+  return order;
+}
+function _rkColState(name, d) {
+  var cs = _rk.cols[name];
+  if (cs && cs.order.length === d.columns.length) return cs;
+  cs = { order: _rkDefaultOrder(d), hidden: {} };
+  var saved = null;
+  try { saved = JSON.parse(localStorage.getItem('rk-cols-' + name) || 'null'); } catch (e) {}
+  if (saved && saved.order) {
+    var idx = {}; d.columns.forEach(function(c, i) { idx[c] = i; });
+    var order = [], seen = {};
+    saved.order.forEach(function(c) { if (idx[c] !== undefined && !seen[c]) { seen[c] = 1; order.push(idx[c]); } });
+    d.columns.forEach(function(c, i) { if (!seen[c]) order.push(i); });
+    cs.order = order;
+    (saved.hidden || []).forEach(function(c) { if (idx[c] !== undefined) cs.hidden[idx[c]] = true; });
+  }
+  _rk.cols[name] = cs;
+  return cs;
+}
+function _rkSaveCols() {
+  var name = _rk.active, d = _rk.data[name], cs = _rk.cols[name];
+  if (!d || !cs) return;
+  try {
+    localStorage.setItem('rk-cols-' + name, JSON.stringify({
+      order: cs.order.map(function(i) { return d.columns[i]; }),
+      hidden: cs.order.filter(function(i) { return cs.hidden[i]; }).map(function(i) { return d.columns[i]; })
+    }));
+  } catch (e) {}
+}
+// ── column widths (kept per sheet in the browser, by column name) ──
+function _rkWidths(name) {
+  if (!_rk.widths[name]) { var w = {}; try { w = JSON.parse(localStorage.getItem('rk-w-' + name) || '{}') || {}; } catch (e) {} _rk.widths[name] = w; }
+  return _rk.widths[name];
+}
+function _rkSaveWidths() { try { localStorage.setItem('rk-w-' + _rk.active, JSON.stringify(_rkWidths(_rk.active))); } catch (e) {} }
+function _rkWStyle(colIdx) {
+  var d = _rk.data[_rk.active], w = d ? _rkWidths(_rk.active)[d.columns[colIdx]] : 0;
+  return w ? ';width:' + w + 'px;min-width:' + w + 'px;max-width:' + w + 'px' : '';
+}
+function _rkSetColWidth(colIdx, w) {          // live: header and the cells of the rendered rows
+  var d = _rk.data[_rk.active], grid = document.getElementById('rk-grid');
+  w = Math.max(30, Math.round(w));
+  _rkWidths(_rk.active)[d.columns[colIdx]] = w;
+  var k = _rk.vis.indexOf(colIdx) + 1;
+  if (k < 1) return;
+  Array.prototype.forEach.call(grid.querySelectorAll('tr > :nth-child(' + k + ')'), function(c) { c.style.width = c.style.minWidth = c.style.maxWidth = w + 'px'; });
+}
+// "Autofit": the widths that show the longest text of the rows on the page (at most 700 px per column)
+function _rkAutofit(onlyCol) {
+  var d = _rk.data[_rk.active];
+  if (!d || !_rk.vis) return;
+  var ctx = document.createElement('canvas').getContext('2d');
+  var tbody = document.getElementById('rk-tbody');
+  var cell = tbody && tbody.querySelector('td');
+  var cs = cell ? getComputedStyle(cell) : null;
+  ctx.font = cs ? (cs.fontSize + ' ' + cs.fontFamily) : '11px sans-serif';
+  var rows = _rk.view.slice(0, 500);
+  (onlyCol !== undefined ? [onlyCol] : _rk.vis).forEach(function(j) {
+    var w = ctx.measureText(String(d.columns[j])).width + 36;     // header: padding, sort arrow, resize handle
+    rows.forEach(function(r) {
+      var v = r[j]; if (v === null || v === undefined) return;
+      var t = String(v), link = _rkHyperlink(t); if (link) t = link.text;
+      var tw = ctx.measureText(t.slice(0, 400)).width + 18;
+      if (tw > w) w = tw;
+    });
+    _rkSetColWidth(j, Math.min(w, 700));
+  });
+  _rkSaveWidths();
+}
+function _rkWireResize(grid) {
+  Array.prototype.forEach.call(grid.querySelectorAll('.rk-rz'), function(h) {
+    var col = parseInt(h.getAttribute('data-col'), 10);
+    h.onclick = function(e) { e.stopPropagation(); };
+    h.ondblclick = function(e) { e.stopPropagation(); _rkAutofit(col); };
+    h.onmousedown = function(e) {
+      e.preventDefault(); e.stopPropagation();
+      var th = h.parentNode, x0 = e.clientX, w0 = th.offsetWidth;
+      function move(ev) { _rkSetColWidth(col, w0 + ev.clientX - x0); }
+      function up() { document.removeEventListener('mousemove', move, true); document.removeEventListener('mouseup', up, true); _rkSaveWidths(); }
+      document.addEventListener('mousemove', move, true);
+      document.addEventListener('mouseup', up, true);
+    };
+  });
+}
+function _rkWireHeaders(grid) {
+  _rkWireResize(grid);
+  var dragged = null;
+  Array.prototype.forEach.call(grid.querySelectorAll('th[data-col]'), function(th) {
+    th.ondragstart = function(e) { dragged = parseInt(th.getAttribute('data-col'), 10); e.dataTransfer.effectAllowed = 'move'; try { e.dataTransfer.setData('text/plain', String(dragged)); } catch (x) {} };
+    th.ondragover = function(e) { if (dragged !== null) { e.preventDefault(); th.style.outline = '2px solid #4f8ef7'; } };
+    th.ondragleave = function() { th.style.outline = ''; };
+    th.ondrop = function(e) {
+      e.preventDefault(); th.style.outline = '';
+      var target = parseInt(th.getAttribute('data-col'), 10);
+      if (dragged === null || dragged === target) return;
+      var cs = _rk.cols[_rk.active], order = cs.order.filter(function(i) { return i !== dragged; });
+      order.splice(order.indexOf(target), 0, dragged);   // the dragged column goes where the target column was
+      cs.order = order; dragged = null;
+      _rkSaveCols(); _rkRenderGrid();
+    };
+    th.ondragend = function() { dragged = null; };
+  });
+}
+function _rkCloseColMenu() {
+  var m = document.getElementById('rk-col-menu');
+  if (m) m.remove();
+  document.removeEventListener('mousedown', _rkColMenuAway, true);
+}
+function _rkColMenuAway(e) { var m = document.getElementById('rk-col-menu'); if (m && !m.contains(e.target) && !e.target.closest('[onclick^="_rkColMenu"]')) _rkCloseColMenu(); }
+function _rkColMenu(ev) {
+  if (document.getElementById('rk-col-menu')) { _rkCloseColMenu(); return; }
+  var d = _rk.data[_rk.active]; if (!d) return;
+  var cs = _rkColState(_rk.active, d);
+  var m = document.createElement('div');
+  m.id = 'rk-col-menu';
+  var anchor = ev.currentTarget || _rk.colBtn; _rk.colBtn = anchor;
+  var r = anchor.getBoundingClientRect();
+  m.style.cssText = 'position:fixed;z-index:10000;top:' + (r.bottom + 4) + 'px;right:' + Math.max(8, window.innerWidth - r.right) + 'px;max-height:60vh;overflow:auto;background:#1a1f33;border:1px solid #3a4160;border-radius:6px;padding:6px 8px;font-size:12px;color:#c8cde4;box-shadow:0 6px 20px rgba(0,0,0,.5)';
+  m.innerHTML = '<div style="display:flex;gap:6px;margin-bottom:6px"><button class="btn-ghost" style="padding:2px 8px;font-size:11px" data-act="all">Show all</button>' +
+    '<button class="btn-ghost" style="padding:2px 8px;font-size:11px" data-act="reset">Reset order</button></div>' +
+    cs.order.map(function(i) {
+      return '<label style="display:flex;align-items:center;gap:6px;margin:0;padding:2px 0;cursor:pointer;white-space:nowrap"><input type="checkbox" style="width:auto;margin:0" data-i="' + i + '"' + (cs.hidden[i] ? '' : ' checked') + '> ' + escHtml(d.columns[i]) + '</label>';
+    }).join('');
+  m.onchange = function(e) {
+    var i = e.target.getAttribute('data-i'); if (i === null) return;
+    if (e.target.checked) delete cs.hidden[i]; else cs.hidden[i] = true;
+    _rkSaveCols(); _rkRenderGrid();
+  };
+  m.onclick = function(e) {
+    var act = e.target.getAttribute('data-act'); if (!act) return;
+    if (act === 'all') cs.hidden = {}; else { cs.order = _rkDefaultOrder(d); cs.hidden = {}; }
+    _rkSaveCols(); _rkRenderGrid(); _rkCloseColMenu(); _rkColMenu(ev);
+  };
+  document.body.appendChild(m);
+  document.addEventListener('mousedown', _rkColMenuAway, true);
+}
+
+function _rkRenderGrid() {
+  var name = _rk.active, d = _rk.data[name], grid = document.getElementById('rk-grid');
+  if (!d) return;
+  var order = _rk.sort[name];                        // { col, dir }
+  var rows = _rkFiltered(name, d);
+  _rkShowFilterBar(name, d.server ? d.total : rows.length, d.server ? d.total : d.rows.length);
+  // the "WEIGHTS:" row is part of the header: it is never sorted or filtered out and always stays on top
+  var pinned = d.server ? (d.pinned || []) : d.rows.filter(_rkIsWeightsRow);
+  rows = rows.filter(function(r) { return !_rkIsWeightsRow(r); });
+  if (order && !d.server) {
+    var c = order.col, dir = order.dir;
+    rows = rows.slice().sort(function(a, b) {
+      var x = a[c], y = b[c];
+      if (x === null || x === undefined || x === '') return (y === null || y === undefined || y === '') ? 0 : 1;   // blanks last
+      if (y === null || y === undefined || y === '') return -1;
+      var r = (typeof x === 'number' && typeof y === 'number') ? x - y : String(x).localeCompare(String(y), undefined, { numeric: true, sensitivity: 'base' });
+      return dir * r;
+    });
+  }
+  // pages of RK_PAGE rows: big sheets are paged by the server (d.rows is the current page), the others here
+  var page, pages, total;
+  if (d.server) { page = d.page; pages = d.pages; total = d.total; }
+  else {
+    total = rows.length; pages = Math.max(1, Math.ceil(total / RK_PAGE));
+    page = Math.min(Math.max(1, _rk.page[name] || 1), pages); _rk.page[name] = page;
+    rows = rows.slice((page - 1) * RK_PAGE, page * RK_PAGE);
+  }
+  _rk.total = total; _rk.pageNo = page; _rk.pages = pages;
+  _rkShowPager();
+  _rk.view = pinned.concat(rows); _rk.shown = 0;
+  var th = 'position:sticky;top:0;background:#1a1f33;border:1px solid #2d3147;color:#8899cc;padding:3px 8px;white-space:nowrap;cursor:pointer;text-align:left;z-index:1';
+  var cs = _rkColState(name, d);
+  _rk.vis = cs.order.filter(function(i) { return !cs.hidden[i]; });
+  var html = '<table style="border-collapse:collapse"><thead><tr>' + _rk.vis.map(function(i) {
+    var arrow = order && order.col === i ? (order.dir > 0 ? ' ▲' : ' ▼') : '';
+    return '<th draggable="true" data-col="' + i + '" style="' + th + ';overflow:hidden;text-overflow:ellipsis' + _rkWStyle(i) + '" ' + 'onclick="_rkSortBy(' + i + ')" title="Click to sort; drag to move the column"' + '>' + escHtml(d.columns[i]) + arrow + '<span class="rk-rz" data-col="' + i + '" title="Drag to resize; double-click to fit" style="position:absolute;right:0;top:0;bottom:0;width:6px;cursor:col-resize"></span></th>';
+  }).join('') + '</tr></thead><tbody id="rk-tbody"></tbody></table>';
+  grid.innerHTML = html;
+  _rkWireHeaders(grid);
+  grid.scrollTop = 0;
+  grid.onscroll = function() { if (grid.scrollTop + grid.clientHeight >= grid.scrollHeight - 200) _rkMoreRows(); };
+  _rkMoreRows();
+  var hd = grid.querySelector('thead');             // keep the WEIGHTS row visible below the header while scrolling
+  Array.prototype.forEach.call(grid.querySelectorAll('tr[data-pin] td'), function(td) { td.style.position = 'sticky'; td.style.top = (hd ? hd.offsetHeight : 22) + 'px'; td.style.background = '#1a1f33'; td.style.zIndex = '1'; });
+  while (_rk.shown < _rk.view.length && grid.scrollHeight <= grid.clientHeight) _rkMoreRows();   // fill a tall window
+}
+
+function _rkIsWeightsRow(r) {
+  return r.some(function(v) { return typeof v === 'string' && v.trim() === 'WEIGHTS:'; });
+}
+
+// Excel cells written as =HYPERLINK("url","text") (PMID, DOI, ...) are shown as a link with the text; only http(s) links are made
+function _rkHyperlink(s) {
+  var m = /^=HYPERLINK\("((?:[^"]|"")*)","((?:[^"]|"")*)"\)$/i.exec(s);
+  if (!m) return null;
+  var url = m[1].replace(/""/g, '"');
+  if (!/^https?:\/\//i.test(url)) return null;
+  return { url: url, text: m[2].replace(/""/g, '"') };
+}
+
+function _rkMoreRows() {
+  var tb = document.getElementById('rk-tbody');
+  if (!tb || _rk.shown >= _rk.view.length) return;
+  var td = 'border:1px solid #1e2340;color:#c8cde4;padding:2px 8px;vertical-align:top;max-width:380px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap';
+  var end = Math.min(_rk.view.length, _rk.shown + RK_CHUNK), html = '';
+  for (var i = _rk.shown; i < end; i++) {
+    var cols = _rk.data[_rk.active].columns, rowIdx = i;
+    var rowVals = _rk.view[i];
+    html += '<tr' + (_rkIsWeightsRow(rowVals) ? ' data-pin="1"' : '') + '>' + _rk.vis.map(function(j) {
+      var v = rowVals[j];
+      var s = (v === null || v === undefined) ? '' : String(v);
+      var ctx = _rkCellSupported(_rk.active, cols[j]) ? ' oncontextmenu="return _rkCellMenu(event,' + rowIdx + ',' + j + ')"' : '';
+      var link = _rkHyperlink(s);
+      var shown = link ? '<a href="' + escHtml(link.url) + '" target="_blank" rel="noopener noreferrer" style="color:#6ab4ff;text-decoration:underline">' + escHtml(link.text) + '</a>' : escHtml(s);
+      return '<td' + ctx + ' style="' + td + (typeof v === 'number' ? ';text-align:right' : '') + _rkWStyle(j) + '" title="' + escHtml((link ? link.url : s).slice(0, 400)) + '">' + shown + '</td>';
+    }).join('') + '</tr>';
+  }
+  tb.insertAdjacentHTML('beforeend', html);
+  _rk.shown = end;
+  document.getElementById('rk-rowcount').textContent = (_rk.total || 0).toLocaleString() + ' rows' + (_rk.pages > 1 ? ' (page ' + _rk.pageNo + ' of ' + _rk.pages.toLocaleString() + ')' : '') + ' × ' + _rk.vis.length + ' of ' + _rk.data[_rk.active].columns.length + ' columns' +
+    (end < _rk.view.length ? ' (scroll to load more)' : '');
+}
+
+// ── saved runs: ranking_results/<user>_<targets>_<timestamp>/ on the server ──
+async function openSavedRankings() {
+  var box = document.getElementById('rk-saved-list');
+  document.getElementById('rk-saved-modal').style.display = 'flex';
+  box.innerHTML = '<div style="padding:12px;color:#7a8099">Loading…</div>';
+  try {
+    var list = await api('/api/ranking/indications/saved', null, 'GET');
+    if (!list.length) { box.innerHTML = '<div style="padding:12px;color:#7a8099">No saved ranking results yet. Every finished run is saved automatically.</div>'; return; }
+    var td = 'padding:5px 8px;border-bottom:1px solid #1e2340;vertical-align:top';
+    box.innerHTML = '<table style="border-collapse:collapse;width:100%;font-size:12px;color:#c8cde4"><thead><tr style="color:#8899cc;text-align:left">' +
+      '<th style="' + td + '">Targets</th><th style="' + td + '">Started</th><th style="' + td + '">Time</th><th style="' + td + '">User</th><th style="' + td + '">Sheets (rows)</th><th style="' + td + '"></th></tr></thead><tbody>' +
+      list.map(function(r) {
+        var secs = r.durationSeconds || 0;
+        return '<tr><td style="' + td + '">' + escHtml((r.targets || []).join(', ')) + '</td><td style="' + td + ';white-space:nowrap">' + escHtml(new Date(r.started).toLocaleString()) +
+          '</td><td style="' + td + ';white-space:nowrap">' + Math.floor(secs / 60) + ' min ' + (secs % 60) + ' s</td><td style="' + td + '">' + escHtml(r.user || '') +
+          '</td><td style="' + td + ';color:#7a8099">' + escHtml(r.sheets || '') + '</td><td style="' + td + ';white-space:nowrap">' +
+          '<button class="btn-primary" style="padding:3px 10px;font-size:12px" data-open="' + escHtml(r.id) + '">Open</button> ' +
+          '<button class="btn-ghost" style="padding:3px 10px;font-size:12px;color:#e05560;border-color:#e05560" data-del="' + escHtml(r.id) + '">Delete</button></td></tr>';
+      }).join('') + '</tbody></table>';
+    Array.prototype.forEach.call(box.querySelectorAll('[data-open]'), function(b) { b.onclick = function() { _rkOpenSaved(b.getAttribute('data-open')); }; });
+    Array.prototype.forEach.call(box.querySelectorAll('[data-del]'), function(b) { b.onclick = function() { _rkDeleteSaved(b.getAttribute('data-del')); }; });
+  } catch (e) {
+    box.innerHTML = '<div style="padding:12px;color:#e05560">' + escHtml(e.message) + '</div>';
+  }
+}
+
+function closeSavedRankings() { document.getElementById('rk-saved-modal').style.display = 'none'; }
+
+async function _rkOpenSaved(id) {
+  try {
+    var p = await api('/api/ranking/indications/saved/open', { id: id });
+    closeSavedRankings();
+    closeRankingResults();
+    _rkOpenResults(p);
+  } catch (e) {
+    document.getElementById('rk-saved-list').insertAdjacentHTML('afterbegin', '<div style="padding:8px;color:#e05560">' + escHtml(e.message) + '</div>');
+  }
+}
+
+async function _rkDeleteSaved(id) {
+  if (!confirm('Delete this saved ranking result?')) return;
+  try { await api('/api/ranking/indications/saved/' + encodeURIComponent(id), null, 'DELETE'); } catch (e) { alert(e.message); }
+  openSavedRankings();
+}
+
+// ── RefCount cells: right-click -> "View snippets" / "Show as graph" ──
+// The run writes graph.json: for every non-zero RefCount cell the relations whose references were counted in it.
+function _rkCellSupported(sheet, column) {
+  var sp = _rk.support && _rk.support[sheet];
+  if (!sp) return false;
+  if (column === 'Name') return !!sp.snippets;       // Name cell: "View snippets" (all snippets of the indication)
+  if (column === 'Literature rank' || column === 'Total Semantic refcount') return !!(sp.columns && sp.columns.length);   // "Show as graph" of the whole row
+  return !!(sp.columns && sp.columns.indexOf(column) >= 0);   // RefCount cell: "Show as graph"
+}
+
+function _rkCloseCellMenu() {
+  var m = document.getElementById('rk-cell-menu');
+  if (m) m.remove();
+  document.removeEventListener('mousedown', _rkCellMenuAway, true);
+}
+function _rkCellMenuAway(e) { var m = document.getElementById('rk-cell-menu'); if (m && !m.contains(e.target)) _rkCloseCellMenu(); }
+
+function _rkCellMenu(ev, viewIdx, colIdx) {
+  ev.preventDefault();
+  var sheet = _rk.active, d = _rk.data[sheet], row = _rk.view[viewIdx];
+  var urnCol = d.columns.indexOf('URN');
+  var isName = d.columns[colIdx] === 'Name';
+  if (!row || urnCol < 0 || !row[urnCol] || _rkIsWeightsRow(row)) return false;
+  var isSum = d.columns[colIdx] === 'Literature rank' || d.columns[colIdx] === 'Total Semantic refcount';
+  if (!isName && !isSum && !(Number(row[colIdx]) > 0)) return false;   // a RefCount cell needs relations behind it
+  _rkCloseCellMenu();
+  var cell = { sheet: sheet, column: d.columns[colIdx], urn: String(row[urnCol]), name: String(row[d.columns.indexOf('Name')] || '') };
+  var m = document.createElement('div');
+  m.id = 'rk-cell-menu';
+  m.style.cssText = 'position:fixed;z-index:100000;background:#1a1f33;border:1px solid #3a4160;border-radius:6px;padding:4px 0;box-shadow:0 4px 16px rgba(0,0,0,.5);font-size:12px;color:#c8cde4;min-width:150px';
+  (isName ? [['View snippets', _rkViewSnippets]] : [['Show as graph', _rkShowAsGraph]]).forEach(function(it) {
+    var b = document.createElement('div');
+    b.textContent = it[0];
+    b.style.cssText = 'padding:6px 14px;cursor:pointer';
+    b.onmouseenter = function() { b.style.background = '#2a3050'; };
+    b.onmouseleave = function() { b.style.background = ''; };
+    b.onclick = function() { _rkCloseCellMenu(); it[1](cell); };
+    m.appendChild(b);
+  });
+  document.body.appendChild(m);
+  m.style.left = Math.min(ev.clientX, window.innerWidth - m.offsetWidth - 4) + 'px';
+  m.style.top = Math.min(ev.clientY, window.innerHeight - m.offsetHeight - 4) + 'px';
+  document.addEventListener('mousedown', _rkCellMenuAway, true);
+  return false;
+}
+
+async function _rkCellData(cell, withInput) {
+  return await api('/api/ranking/indications/cell?sheet=' + encodeURIComponent(cell.sheet) + '&column=' + encodeURIComponent(cell.column === 'Literature rank' ? '*' : (cell.column === 'Total Semantic refcount' ? '@direct' : cell.column)) +
+                   '&urn=' + encodeURIComponent(cell.urn) + (withInput ? '&input=1' : ''), null, 'GET');
+}
+
+function _rkPlain(v) { return Array.isArray(v) ? (v.length ? String(v[0]) : '') : (v === null || v === undefined ? '' : String(v)); }
+
+// the same relation in a snippet row and in the graph: the two entity names (either order), the relation type and the effect
+function _rkRelKey(a, b, type, effect) {
+  var n = [String(a), String(b)].sort();
+  return n[0] + '\u0001' + n[1] + '\u0001' + String(type || '') + '\u0001' + String(effect || '').toLowerCase();
+}
+
+async function _rkViewSnippets(cell) {
+  var msg = document.getElementById('rk-export-msg');
+  msg.textContent = '';
+  try {
+    var byName = cell.column === 'Name';             // Name cell: every snippet of the indication; RefCount cell: the relations of that cell
+    var snip, keys = null;
+    if (byName) snip = (_rk.support[cell.sheet] || {}).snippets;
+    else {
+      var data = await _rkCellData(cell);
+      snip = data.snippets;
+      var nameOf = {};
+      data.nodes.forEach(function(n) { nameOf[n.id] = _rkPlain((n.properties || {}).Name); });
+      keys = {};
+      data.edges.forEach(function(e) {
+        var p = e.properties || {};
+        keys[_rkRelKey(nameOf[e.startNodeId], nameOf[e.endNodeId], e.type, _rkPlain(p.Effect))] = true;
+      });
+    }
+    if (!snip || !_rk.sheets.some(function(s) { return s.name === snip; })) throw new Error('The snippets worksheet "' + snip + '" is not in this result.');
+    msg.textContent = 'Finding the snippets…';
+    if (!_rk.data[snip]) _rk.data[snip] = await api('/api/ranking/indications/result?sheet=' + encodeURIComponent(snip), null, 'GET');
+    var short = cell.column === 'Literature rank' ? 'all evidence' : (cell.column === 'Total Semantic refcount' ? 'direct evidence' : cell.column.replace(/^RefCount to /i, ''));
+    var fdesc = byName ? cell.name : cell.name + ' \u00d7 ' + short;
+    if (_rk.data[snip].server) {                   // big sheet: the server picks the rows, pages of 1000
+      var fr = await api('/api/ranking/indications/result/filter', { sheet: snip, keys: keys ? Object.keys(keys) : null, indication: cell.name });
+      _rk.filter[snip] = { server: true, id: fr.id, indication: cell.name, desc: fdesc };
+      _rk.data[snip] = await api('/api/ranking/indications/result?sheet=' + encodeURIComponent(snip) + '&page=1&filter=' + encodeURIComponent(fr.id) + (_rk.sort[snip] ? '&sort=' + _rk.sort[snip].col + '&dir=' + _rk.sort[snip].dir : ''), null, 'GET');
+    } else {
+      _rk.filter[snip] = { keys: keys, indication: cell.name, desc: fdesc };
+      _rk.page[snip] = 1;
+    }
+    msg.textContent = '';
+    await _rkSelectTab(snip);
+  } catch (e) {
+    msg.textContent = 'View snippets failed: ' + e.message;
+  }
+}
+
+function _rkFiltered(sheet, d) {
+  var f = _rk.filter[sheet];
+  if (!f || d.server) return d.rows;                 // a big sheet is already filtered by the server
+  var col = function(n) { return d.columns.findIndex(function(c) { return String(c).toLowerCase() === n; }); };
+  var iC = col('concept'), iE = col('entity'), iT = col('reltype'), iF = col('effect'), iI = col('indication');
+  if (!f.keys) {                                     // all snippets of one indication
+    if (iI < 0) return d.rows;
+    return d.rows.filter(function(r) { return String(r[iI]) === f.indication; });
+  }
+  if (iC < 0 || iE < 0) return d.rows;
+  return d.rows.filter(function(r) {
+    if (iI >= 0 && f.indication && String(r[iI]) !== f.indication) return false;
+    return f.keys[_rkRelKey(r[iC], r[iE], iT >= 0 ? r[iT] : '', iF >= 0 ? r[iF] : '')] === true;
+  });
+}
+
+function _rkShowFilterBar(sheet, shown, total) {
+  var bar = document.getElementById('rk-filterbar');
+  if (!bar) return;
+  var f = _rk.filter[sheet];
+  if (!f) { bar.style.display = 'none'; return; }
+  bar.style.display = 'flex';
+  document.getElementById('rk-filter-text').textContent = 'Snippets for ' + f.desc + ' \u2014 ' + (f.server ? shown.toLocaleString() + ' rows' : shown + ' of ' + total + ' rows');
+}
+
+async function _rkClearFilter() {
+  var name = _rk.active, d = _rk.data[name];
+  delete _rk.filter[name];
+  _rk.page[name] = 1;
+  if (d && d.server) { await _rkServerPage(name, 1); return; }
+  _rkRenderGrid();
+}
+
+async function _rkShowAsGraph(cell) {
+  var msg = document.getElementById('rk-export-msg');
+  msg.textContent = '';
+  try {
+    var data = await _rkCellData(cell, true);   // + the input nodes of the ranking and their database relations to the nodes of the cell
+    var short = cell.column.replace(/^RefCount to /i, '');
+    document.getElementById('rk-results-modal').style.display = 'none';   // the results stay in memory: the button below brings them back
+    _rkBackButton();
+    createNewTab((cell.name + ' \u00d7 ' + short).slice(0, 60));
+    mergeGraphData({ nodes: data.nodes, edges: data.edges });
+    updateStats();
+    applyLayout('concentric');
+    // Database -> Load similar relations, in the background: adds the database relations with their references;
+    // the layout is repeated afterwards because the new relations change the node degrees
+    // the search can finish after the user has gone to another tab: the layout is repeated only if this graph is still the one on screen,
+    // otherwise it would rearrange the graph of whatever tab is open (and wipe a manual layout)
+    var graphTab = tabs[activeTabIdx];
+    Promise.resolve(loadSimilarRelations({ silent: true }))
+      .then(function() { if (tabs[activeTabIdx] === graphTab) applyLayout('concentric'); })
+      .catch(function() {});
+  } catch (e) {
+    msg.textContent = 'Show as graph failed: ' + e.message;
+  }
+}
+
+// Hide the viewer without closing it: the "Ranking results" button in the graph view brings it back
+function hideRankingResults() {
+  document.getElementById('rk-results-modal').style.display = 'none';
+  _rkBackButton();
+}
+
+function _rkBackButton() {
+  if (document.getElementById('rk-back-btn')) return;
+  var b = document.createElement('button');
+  b.id = 'rk-back-btn';
+  b.className = 'btn-primary';
+  b.textContent = '\u21a9 Ranking results';
+  b.style.cssText = 'position:fixed;left:16px;bottom:16px;z-index:9000;padding:6px 14px;font-size:12px';
+  b.onclick = function() { document.getElementById('rk-results-modal').style.display = 'flex'; b.remove(); };
+  document.body.appendChild(b);
+}
+
+function _rkSortBy(col) {
+  var cur = _rk.sort[_rk.active];
+  _rk.sort[_rk.active] = { col: col, dir: cur && cur.col === col ? -cur.dir : -1 };
+  _rk.page[_rk.active] = 1;
+  var d = _rk.data[_rk.active];
+  if (d && d.server) {                               // big sheet: the server sorts all rows (the first sort of a column can take a while)
+    document.getElementById('rk-rowcount').textContent = 'Sorting…';
+    _rkServerPage(_rk.active, 1);
+    return;
+  }
+  _rkRenderGrid();
+}
+
+async function exportRankingExcel() {
+  var msg = document.getElementById('rk-export-msg'), btn = document.getElementById('rk-export-btn');
+  msg.textContent = '';
+  btn.disabled = true;
+  try {
+    var res = await fetch('/api/ranking/indications/export', { headers: { 'Authorization': 'Bearer ' + authToken } });
+    if (res.status === 401) { logout(); return; }
+    if (!res.ok) { var j = await res.json().catch(function() { return {}; }); throw new Error(j.error || ('HTTP ' + res.status)); }
+    var blob = await res.blob();
+    var cd = res.headers.get('Content-Disposition') || '';
+    var m = /filename="?([^";]+)"?/i.exec(cd);
+    var a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = m ? m[1] : 'Indications4targets.xlsx';
+    document.body.appendChild(a); a.click(); document.body.removeChild(a);
+    setTimeout(function() { URL.revokeObjectURL(a.href); }, 5000);
+  } catch (e) {
+    msg.textContent = 'Export failed: ' + e.message;
+  } finally {
+    btn.disabled = false;
+  }
 }
 
 function openStatisticsDialog() {
@@ -3117,8 +4297,10 @@ function _curRenderSteps(jobSteps) {
     var js = byId[s.id];
     var checked = js ? js.status !== 'skipped' : (s.id in prevChecked ? prevChecked[s.id] : true);
     var status = js && js.status !== 'skipped' ? js.status : '';
-    var extra = js && js.result !== undefined ? ' <span style="color:#7a8099;white-space:nowrap">(' + Number(js.result).toLocaleString() + ' changed)</span>' : '';
-    if (js && js.failed > 0) extra += ' <span style="color:#e05560;white-space:nowrap">(' + Number(js.failed).toLocaleString() + ' failed)</span>';
+    // the count returned by the step (mergedCount) is shown next to the elapsed time, in the last column
+    var countTxt = js && js.result !== undefined ? Number(js.result).toLocaleString() + (s.num ? ' merged' : ' changed') : '';
+    var extra = '';
+    if (js && js.failed > 0) extra +=' <span style="color:#e05560;white-space:nowrap">(' + Number(js.failed).toLocaleString() + ' failed)</span>';
     var elapsed = '';
     if (js && js.status === 'running' && js.startedAt) elapsed = _curFmt(Date.now() + _curClockSkew - js.startedAt);
     else if (js && js.elapsedMs !== undefined) elapsed = _curFmt(js.elapsedMs);
@@ -3128,11 +4310,12 @@ function _curRenderSteps(jobSteps) {
       + '<td style="' + TD + 'text-align:center;color:' + (_CUR_COLOR[status] || '#7a8099') + '">' + (status ? _CUR_ICON[status] : '') + '</td>'
       + '<td style="' + TD + 'color:#7a8099;white-space:nowrap"><label for="' + cbId + '" style="margin:0;display:inline;cursor:pointer">' + _curStepLabel(s) + '</label></td>'
       + '<td style="' + TD + 'color:' + (status === 'running' ? '#8fb8ff' : '#c8cde4') + '"><label for="' + cbId + '" style="margin:0;display:inline;cursor:pointer;color:inherit">' + escHtml(s.name) + '</label>' + extra + '</td>'
-      + '<td style="' + TD + 'text-align:right;white-space:nowrap;color:' + (status === 'running' ? '#8fb8ff' : '#7a8099') + '">' + elapsed + '</td>'
+      + '<td style="' + TD + 'text-align:right;white-space:nowrap;color:' + (status === 'running' ? '#8fb8ff' : '#7a8099') + '">'
+        + (countTxt ? '<span style="color:#c8cde4;margin-right:12px">' + countTxt + '</span>' : '') + elapsed + '</td>'
       + '</tr>';
   }).join('');
   box.innerHTML = '<table style="width:100%;border-collapse:collapse;table-layout:fixed;font-size:12px">'
-    + '<colgroup><col style="width:34px"><col style="width:30px"><col style="width:76px"><col><col style="width:118px"></colgroup>'
+    + '<colgroup><col style="width:34px"><col style="width:30px"><col style="width:76px"><col><col style="width:230px"></colgroup>'
     + '<tbody>' + rows + '</tbody></table>';
   _curUpdateCount();
 }
@@ -4289,7 +5472,7 @@ function _buildCyEdgeData(e, srcCyId, tgtCyId) {
   var numRefs = _inlineRefs
     ? calcRefCount(_inlineRefs)
     : _sumRelProp(p.RelationNumberOfReferences);
-  var undirected = p.directed === false || !p.directed && !DIRECT_TYPES.has(e.type || '');
+  var undirected = _isUndirected(e.type, p);
   return {
     id:           e.id,
     elementId:    e.elementId || e.id,
@@ -4454,8 +5637,7 @@ function mergeGraphData(newData) {
       : e;
     graphData.edges.push(edgeForGraph);
     addedEdges++;
-    var undirected = !(e.properties && e.properties.directed !== false &&
-                       (e.properties.directed || DIRECT_TYPES.has(e.type || '')));
+    var undirected = _isUndirected(e.type, e.properties);
     cy.add({
       group: 'edges',
       classes: undirected ? 'undirected' : '',
@@ -5117,8 +6299,7 @@ function renderGraph(data, savedPositions) {
     // drifted (missing relIds' list-valued-RelationID handling, and a
     // simpler "undirected" fallback that didn't consider relation type),
     // same `undirected`/`classes` computation as those other callers use.
-    var undirected = !(e.properties && e.properties.directed !== false &&
-                       (e.properties.directed || DIRECT_TYPES.has(e.type || '')));
+    var undirected = _isUndirected(e.type, e.properties);
     cyEdges.push({
       group: 'edges',
       classes: undirected ? 'undirected' : '',
@@ -5353,7 +6534,7 @@ var _layoutBasePositions = null;  // node positions captured when slider was fir
 
 function applyLayoutScale(val) {
   if (!cy) return;
-  val = parseFloat(val);
+  val = Math.pow(10, parseFloat(val));   // the slider is logarithmic: -2 .. 1 = 0.01x .. 10x
 
   // Update the label
   var lbl = document.getElementById('layout-scale-label');
@@ -5403,7 +6584,7 @@ function applyLayoutScale(val) {
 function resetLayoutScale() {
   _layoutBasePositions = null;
   var slider = document.getElementById('layout-scale-slider');
-  if (slider) slider.value = '1';
+  if (slider) slider.value = '0';
   var lbl = document.getElementById('layout-scale-label');
   if (lbl) lbl.textContent = '1×';
 }
@@ -8424,6 +9605,7 @@ function updateStats() {
 
 function updateSelectionInfo() {
   if (!cy) return;
+  updateDeleteDbMenu();
   _syncTableSelectionFromGraph();
   var selNodes = cy.nodes(':selected').length;
   var selEdges = cy.edges(':selected').length;
@@ -8594,7 +9776,7 @@ function renderTooltip(edge, refs) {
   var confidence = edge.data('confidence');
   var citationScore = edge.data('citationScore');
 
-  var NONDIRECTIONAL = new Set(['Binding','CellExpression','FunctionalAssociation','Metabolization','Paralog']);
+  var NONDIRECTIONAL = NONDIRECTIONAL_TYPES;
   var isNonDir = NONDIRECTIONAL.has(relType);
   var normEff  = effect ? String(effect).trim().toLowerCase() : '';
 
@@ -11657,16 +12839,23 @@ async function matchRnefRelationsToNeo4j() {
 // (e.g. same Effect but Mechanism = "direct interaction" vs. none). Whether
 // or not a similar/exact-property match is found here has no bearing on the
 // original relation's own (deterministically computed) RelationID.
-async function loadSimilarRelations() {
-  if (!cy || !graphData) { alert('No pathway loaded.'); return; }
-  if (matchingInProgress) { alert('Relation matching is still in progress. Please wait for it to finish before loading similar relations.'); return; }
+// opts.silent: run in the background without the pop-up messages (used by Ranking -> "Show as graph"); what would have been
+// said is written to the console instead.
+async function loadSimilarRelations(opts) {
+  var silent = !!(opts && opts.silent);
+  var say = function(msg) { if (silent) console.log('[similar relations] ' + msg); else alert(msg); };
+  if (!cy || !graphData) { say('No pathway loaded.'); return; }
+  if (matchingInProgress && silent) {                 // the caller just built the graph: give the matching a moment to finish
+    for (var w = 0; w < 100 && matchingInProgress; w++) await new Promise(function(r) { setTimeout(r, 300); });
+  }
+  if (matchingInProgress) { say('Relation matching is still in progress. Please wait for it to finish before loading similar relations.'); return; }
 
   // Capture which tab started this search NOW (synchronously).
   // After the async API call returns the user may have switched to another tab;
   // this index lets us route writes to the correct graphData snapshot.
   var simTabIdx = activeTabIdx;
 
-  var NONDIRECTIONAL = new Set(['Binding','CellExpression','FunctionalAssociation','Metabolization','Paralog']);
+  var NONDIRECTIONAL = NONDIRECTIONAL_TYPES;
 
   // Build both maps directly from live cy nodes — more reliable than graphData
   // after enrichNodesFromNeo4j may have transformed node properties.
@@ -11701,7 +12890,7 @@ async function loadSimilarRelations() {
   // database-confirmation gate (RelationID has no bearing on this search).
   var searchEdges = cy.edges().filter(function(e) { return !!e.data('edgeURN'); });
   if (!searchEdges.length) {
-    alert('This pathway has no RNEF-sourced relations to search for.');
+    say('This pathway has no RNEF-sourced relations to search for.');
     return;
   }
 
@@ -11725,7 +12914,7 @@ async function loadSimilarRelations() {
       + 'Relations: ' + searchEdges.length + '\n'
       + 'Nodes with URN: ' + Object.keys(nodeUrnById).length + '\n'
       + 'Sample source IDs: ' + searchEdges.slice(0,3).map(function(e){ return e.data('source'); }).join(', ');
-    alert(diag);
+    say(diag);
     return;
   }
 
@@ -11856,12 +13045,12 @@ async function loadSimilarRelations() {
       + '  Relations with an exact Type+Effect match (Check 1): ' + exactCount + '\n'
       + '  Relations with only a Check 2/3 similar match: ' + similarIdxs.size + '\n'
       + '  Similar relations loaded from Neo4j: ' + addedEdges;
-    alert(msg);
+    say(msg);
 
   } catch (err) {
     if (simSpan.parentNode) simSpan.remove();
     _simSpan = null;
-    alert('Load similar relations failed: ' + err.message);
+    say('Load similar relations failed: ' + err.message);
   }
 }
 
@@ -12016,7 +13205,7 @@ async function findRelationsBetweenGroups(filterType) {
   pushUndo();
 
   // Add edges to graph
-  var NONDIRECTIONAL = new Set(['Binding','CellExpression','FunctionalAssociation','Metabolization','Paralog']);
+  var NONDIRECTIONAL = NONDIRECTIONAL_TYPES;
   var added = 0;
   newRelations.forEach(function(rel) {
     var srcCyId = urnToCyId[rel.rURN];
@@ -12147,7 +13336,7 @@ async function connectSelectedNodes(filterType) {
 
   pushUndo();
 
-  var NONDIRECTIONAL = new Set(['Binding','CellExpression','FunctionalAssociation','Metabolization','Paralog']);
+  var NONDIRECTIONAL = NONDIRECTIONAL_TYPES;
   var added = 0;
   newRelations.forEach(function(rel) {
     var srcCyId = urnToCyId[rel.rURN];
@@ -14111,7 +15300,7 @@ function _renderOntologyHierarchical(container) {
       + 'overflow:hidden;user-select:none;cursor:pointer" '
       + 'onmouseenter="this.style.background=\'#151f35\'" onmouseleave="this.style.background=\'\'">'
       + arrow
-      + '<span style="overflow:hidden;text-overflow:ellipsis;flex:1" title="' + safeUrn + '">'
+      + '<span style="overflow:hidden;text-overflow:ellipsis;flex:1;user-select:text;-webkit-user-select:text;cursor:text" title="' + safeUrn + '">'
       + _ontoEscHtml(node.name) + '</span>'
       + _ontoCntBadge(node.graphCount)
       + '</div>';
@@ -15316,6 +16505,30 @@ function rcAddNewRef() {
   rcRenderRefCard();
 }
 
+// Yes/No question; "No" is the default (focused, Esc answers No). Resolves true only for Yes.
+function _askYesNo(title, text) {
+  return new Promise(function(resolve) {
+    var bd = document.createElement('div');
+    bd.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:200000;display:flex;align-items:center;justify-content:center';
+    var box = document.createElement('div');
+    box.style.cssText = 'background:#1a1f33;border:1px solid #3a4160;border-radius:10px;padding:20px 24px;width:460px;max-width:92vw;color:#e0e0e0;box-shadow:0 8px 32px rgba(0,0,0,.6)';
+    var h = document.createElement('div'); h.textContent = title; h.style.cssText = 'font-size:16px;font-weight:600;margin-bottom:10px';
+    var t = document.createElement('div'); t.textContent = text; t.style.cssText = 'font-size:12px;color:#aab;white-space:pre-line;margin-bottom:16px';
+    var row = document.createElement('div'); row.style.cssText = 'display:flex;justify-content:flex-end;gap:8px';
+    var yes = document.createElement('button'); yes.className = 'btn-ghost'; yes.textContent = 'Yes';
+    var no = document.createElement('button'); no.className = 'btn-primary'; no.textContent = 'No';
+    function done(v) { document.removeEventListener('keydown', key, true); bd.remove(); resolve(v); }
+    function key(e) { if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); done(false); } }
+    yes.onclick = function() { done(true); };
+    no.onclick = function() { done(false); };
+    document.addEventListener('keydown', key, true);
+    row.appendChild(yes); row.appendChild(no);
+    box.appendChild(h); box.appendChild(t); box.appendChild(row); bd.appendChild(box);
+    document.body.appendChild(bd);
+    no.focus();
+  });
+}
+
 // ── Save to database ──────────────────────────────────────────────────────────
 async function rcSaveToDatabase() {
   var relType = document.getElementById('rc-reltype').value;
@@ -15366,6 +16579,20 @@ async function rcSaveToDatabase() {
     // Include non-empty new refs and all edited existing refs
     return Object.keys(r).some(function(k) { return !k.startsWith('_') && r[k]; });
   });
+
+  // Editing a relation whose RelationID changes (the ID is calculated from its properties/direction) creates a NEW relation
+  // and leaves the old one in the database: ask whether to delete it. The default answer is No.
+  var oldRelIds = [];
+  if (_rc.mode === 'edit' && _rc.existingEdge && _rc.existingEdge.length) {
+    oldRelIds = _relIds(_rc.existingEdge.data('relIds') && _rc.existingEdge.data('relIds').length ? _rc.existingEdge.data('relIds') : _rc.existingEdge.data('relId'))
+      .filter(function(id) { return id !== _rc.currentRelId; });
+  }
+  var deleteOld = false;
+  if (oldRelIds.length) {
+    deleteOld = await _askYesNo('Delete old relation from database?',
+      'The edited relation has a new RelationID (' + _rc.currentRelId + '), so it is saved as a new relation.\n' +
+      'Old RelationID: ' + oldRelIds.join(', ') + '.\nYes deletes the old relation from Neo4j and its references from Postgres.');
+  }
 
   setProgressMsg('⏳ Saving relation…');
   try {
@@ -15430,10 +16657,25 @@ async function rcSaveToDatabase() {
         });
       }
     }
+    var deletedMsg = '';
+    if (deleteOld) {
+      try {
+        var del = await api('/api/curation/delete-relation', { relationIds: oldRelIds });
+        deletedMsg = ' Old relation deleted (' + del.neo4jDeleted + ' in Neo4j, ' + del.pgDeleted + ' reference rows in Postgres).';
+        var oldEdge = _rc.existingEdge;                    // the old relation is gone: remove it from the graph too
+        if (oldEdge && oldEdge.length) {
+          var oldId = oldEdge.id();
+          graphData.edges = graphData.edges.filter(function(e) { return String(e.id) !== oldId; });
+          cy.remove(oldEdge);
+        }
+      } catch (delErr) {
+        alert('The new relation was saved, but the old relation could not be deleted: ' + (delErr.message || delErr));
+      }
+    }
     updateStats();
 
     closeRelationCurationDialog();
-    showAlignHint('Relation saved to database.');
+    showAlignHint('Relation saved to database.' + deletedMsg);
   } catch(err) {
     setProgressMsg(null);
     alert('Save failed: ' + (err.message || err));
@@ -16421,7 +17663,7 @@ function openConnectSelectedResultDialog(options) {
     breakdownEl.innerHTML = '<div style="margin-bottom:4px">Found ' + edges.length + ' relation' + (edges.length === 1 ? '' : 's')
       + ' by type \u2014 tick the relation types to add:</div>'
       + typesSorted.map(function(t) {
-          return '<label style="display:block;padding:1px 0;cursor:pointer"><input type="checkbox" class="csr-type-cb" data-type="' + escHtml(t) + '" checked style="width:auto;margin:0 6px 0 0;vertical-align:middle"> '
+          return '<label style="display:flex;align-items:center;gap:6px;padding:1px 0;margin:0;cursor:pointer"><input type="checkbox" class="csr-type-cb" data-type="' + escHtml(t) + '" checked style="display:inline-block;flex:none;width:auto;margin:0"> '
             + escHtml(t) + ': ' + typeCounts[t] + '</label>';
         }).join('')
       + (typesSorted.length > 1
@@ -21675,6 +22917,233 @@ function pasteClipboard() {
   }
 }
 
+// Database -> Delete selected from database: enabled while something is selected in the graph (user / admin only)
+function updateDeleteDbMenu() {
+  var el = document.getElementById('mi-delete-db');
+  if (!el || !cy) return;
+  var any = cy.elements(':selected').length > 0;
+  var allowed = currentRole === 'user' || currentRole === 'admin';
+  el.classList.toggle('disabled', !(any && allowed));
+  el.title = !allowed ? 'Requires the User or Admin role' : (any ? 'Delete the selected nodes and relations from Neo4j and Postgres' : 'Select nodes or relations in the graph first');
+  var mg = document.getElementById('mi-merge-db');
+  if (mg) {
+    var nSel = cy.nodes(':selected').not('[?isClone]').length;
+    mg.classList.toggle('disabled', !(nSel >= 2 && allowed));
+    mg.title = !allowed ? 'Requires the User or Admin role' : (nSel >= 2 ? 'Merge the selected entities into one anchor entity' : 'Select two or more entities in the graph first');
+  }
+  var mr = document.getElementById('mi-merge-rel');
+  if (mr) {
+    var eSel = cy.edges(':selected').filter(function(e) { return !!e.data('elementId'); }).length;
+    mr.classList.toggle('disabled', !(eSel >= 2 && allowed));
+    mr.title = !allowed ? 'Requires the User or Admin role' : (eSel >= 2 ? 'Merge the selected relations into one anchor relation' : 'Select two or more relations in the graph first');
+  }
+}
+
+// Database -> Merge selected entities: choose the anchor ("Keep entity"), the others are merged into it and deleted from Neo4j / Postgres
+function openMergeEntitiesDialog() {
+  if (!cy || (currentRole !== 'user' && currentRole !== 'admin')) return;
+  var sel = cy.nodes(':selected').not('[?isClone]');
+  if (sel.length < 2) return;
+  var items = [];
+  sel.forEach(function(n) {
+    var gn = graphData.nodes.filter(function(x) { return String(x.id) === n.id(); })[0];
+    var p = (gn && gn.properties) || {};
+    var org = p.Organism !== undefined ? p.Organism : n.data('Organism');
+    var orgs = org == null || org === '' ? [] : (Array.isArray(org) ? org : [org]).map(String);
+    items.push({ cy: n, elementId: String(n.data('elementId') || ''), name: String(p.Name || n.data('label') || n.id()), organisms: orgs });
+  });
+  var isHuman = function(it) { return it.organisms.some(function(o) { return /^(human|homo sapiens)\b/i.test(o.trim()) || /\bhomo sapiens\b/i.test(o); }); };
+  var anchorIdx = items.findIndex(isHuman); if (anchorIdx < 0) anchorIdx = 0;
+
+  var bd = document.createElement('div');
+  bd.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:200000;display:flex;align-items:center;justify-content:center';
+  var box = document.createElement('div');
+  box.style.cssText = 'background:#1a1f33;border:1px solid #3a4160;border-radius:10px;padding:20px 24px;width:620px;max-width:95vw;max-height:90vh;overflow:auto;color:#e0e0e0;box-shadow:0 8px 32px rgba(0,0,0,.6)';
+  var td = 'padding:5px 10px;border-bottom:1px solid #2d3147;vertical-align:top';
+  box.innerHTML = '<div style="font-size:16px;font-weight:600;margin-bottom:6px">Merge selected entities</div>' +
+    '<div style="font-size:12px;color:#aab;margin-bottom:10px">All selected entities are merged into the entity marked "Keep entity": their relations move to it. ' +
+    'The other entities are deleted from Neo4j and Postgres. This operation cannot be reversed.</div>' +
+    '<table style="border-collapse:collapse;width:100%;font-size:12px"><thead><tr style="color:#8899cc;text-align:left"><th style="' + td + '">Name</th><th style="' + td + '">Organism</th><th style="' + td + ';text-align:center">Keep entity</th></tr></thead><tbody>' +
+    items.map(function(it, i) {
+      return '<tr><td style="' + td + '">' + escHtml(it.name) + '</td><td style="' + td + '">' + (it.organisms.length ? escHtml(it.organisms.join(', ')) : '<span style="color:#7a8099">\u2014</span>') +
+        '</td><td style="' + td + ';text-align:center"><input type="radio" name="merge-keep" value="' + i + '"' + (i === anchorIdx ? ' checked' : '') + ' style="width:auto;margin:0"></td></tr>';
+    }).join('') + '</tbody></table>' +
+    '<div id="merge-msg" style="font-size:12px;color:#e05560;min-height:16px;margin-top:8px"></div>' +
+    '<div style="display:flex;justify-content:flex-end;gap:8px;margin-top:8px"><button class="btn-ghost" id="merge-cancel">Cancel</button><button class="btn-primary" id="merge-go">Merge</button></div>';
+  bd.appendChild(box); document.body.appendChild(bd);
+  var close = function() { bd.remove(); };
+  box.querySelector('#merge-cancel').onclick = close;
+  box.querySelector('#merge-go').onclick = async function() {
+    var radio = box.querySelector('input[name="merge-keep"]:checked');
+    var keep = items[radio ? parseInt(radio.value, 10) : anchorIdx];
+    var others = items.filter(function(it) { return it !== keep; });
+    var goBtn = box.querySelector('#merge-go'), msg = box.querySelector('#merge-msg');
+    goBtn.disabled = true; msg.style.color = '#7a8099'; msg.textContent = 'Merging\u2026';
+    try {
+      var eids = await _resolveDbIds(items.map(function(it) { return it.cy; }));
+      items.forEach(function(it) { it.elementId = eids.get(it.cy.id()) || ''; });
+      if (items.some(function(it) { return !it.elementId; })) throw new Error('Some of the selected entities were not found in the database.');
+      var r = await api('/api/curation/merge-nodes', { anchorId: keep.elementId, mergeIds: others.map(function(it) { return it.elementId; }) });
+      // the merged entities leave the graph view (the moved relations are on the anchor in the database: load them again with Explore)
+      var gone = new Set(others.map(function(it) { return it.cy.id(); }));
+      var edgeGone = new Set();
+      others.forEach(function(it) { it.cy.connectedEdges().forEach(function(e) { edgeGone.add(e.id()); }); });
+      var goneEles = cy.collection();
+      others.forEach(function(it) { goneEles = goneEles.union(it.cy); });
+      cy.remove(goneEles);
+      graphData.nodes = graphData.nodes.filter(function(n) { return !gone.has(String(n.id)); });
+      graphData.edges = graphData.edges.filter(function(e) { return !edgeGone.has(String(e.id)); });
+      updateStats(); markActiveTabDirty();
+      close();
+      showAlignHint('Merged ' + r.nodesDeleted + ' entit' + (r.nodesDeleted === 1 ? 'y' : 'ies') + ' into ' + keep.name + ': ' + r.relationsMoved + ' relation(s) moved, ' + r.relationsDropped + ' dropped.');
+    } catch (err) {
+      goBtn.disabled = false; msg.style.color = '#e05560'; msg.textContent = 'Merge failed: ' + (err.message || err);
+    }
+  };
+}
+
+// Neo4j element ids of selected graph items. Items that were not loaded straight from the database (e.g. "Show as graph" of the
+// ranking results) carry no real element id: the server finds them by RelationID / NodeID. Returns a Map(cy id -> element id | '').
+async function _resolveDbIds(eles) {
+  var rels = [], nodes = [], relEles = [], nodeEles = [];
+  var gnode = function(c) { return graphData.nodes.filter(function(x) { return String(x.id) === c.id(); })[0] || {}; };
+  eles.forEach(function(el) {
+    if (el.isEdge()) {
+      var ge = graphData.edges.filter(function(x) { return String(x.id) === el.id(); })[0] || {};
+      var p = ge.properties || {}, sn = gnode(el.source()), tn = gnode(el.target());
+      var rid = p.RelationID !== undefined ? p.RelationID : el.data('relId');
+      rels.push({ elementId: String(el.data('elementId') || ''), relationIds: (Array.isArray(rid) ? rid : [rid]).filter(function(v) { return v != null; }).map(String),
+                  sNid: String((sn.properties || {}).NodeID != null ? sn.properties.NodeID : ''), sLabel: (sn.labels && sn.labels[0]) || el.source().data('nodeType') || '',
+                  eNid: String((tn.properties || {}).NodeID != null ? tn.properties.NodeID : ''), eLabel: (tn.labels && tn.labels[0]) || el.target().data('nodeType') || '' });
+      relEles.push(el);
+    } else {
+      var gn = gnode(el);
+      nodes.push({ elementId: String(el.data('elementId') || ''), nodeId: String((gn.properties || {}).NodeID != null ? gn.properties.NodeID : ''), label: (gn.labels && gn.labels[0]) || el.data('nodeType') || '' });
+      nodeEles.push(el);
+    }
+  });
+  var r = await api('/api/curation/resolve-ids', { rels: rels, nodes: nodes });
+  var m = new Map();
+  relEles.forEach(function(el, i) { m.set(el.id(), r.rels[i] || ''); });
+  nodeEles.forEach(function(el, i) { m.set(el.id(), r.nodes[i] || ''); });
+  return m;
+}
+
+// Database -> Merge selected relations: the references of the other relations are added to the anchor relation ("Keep relation")
+function openMergeRelationsDialog() {
+  if (!cy || (currentRole !== 'user' && currentRole !== 'admin')) return;
+  var sel = cy.edges(':selected');
+  if (sel.length < 2) return;
+  var items = [];
+  sel.forEach(function(e) {
+    var ge = graphData.edges.filter(function(x) { return String(x.id) === e.id(); })[0];
+    var p = (ge && ge.properties) || {};
+    var n = p.RelationNumberOfReferences !== undefined ? p.RelationNumberOfReferences : e.data('RelationNumberOfReferences');
+    var cnt = parseInt(Array.isArray(n) ? n[0] : n, 10);
+    items.push({ cy: e, elementId: String(e.data('elementId') || ''), refs: isNaN(cnt) ? 0 : cnt, hasRefs: n != null && n !== '',
+                 text: String(e.source().data('label') || e.source().id()) + '  ' + (function() {
+                   var ef = p.Effect !== undefined ? p.Effect : e.data('Effect'); ef = String(Array.isArray(ef) ? ef[0] : (ef || '')).toLowerCase();
+                   return ef === 'positive' ? '-+>' : (ef === 'negative' ? '--|' : '-->');
+                 })() + '  ' + String(e.target().data('label') || e.target().id()) + '   [' + String(e.data('type') || e.data('relType') || (ge && ge.type) || '') + ']' });
+  });
+  items.sort(function(a, b) { return b.refs - a.refs; });
+
+  var bd = document.createElement('div');
+  bd.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:200000;display:flex;align-items:center;justify-content:center';
+  var box = document.createElement('div');
+  box.style.cssText = 'background:#1a1f33;border:1px solid #3a4160;border-radius:10px;padding:20px 24px;width:720px;max-width:95vw;max-height:90vh;overflow:auto;color:#e0e0e0;box-shadow:0 8px 32px rgba(0,0,0,.6)';
+  var td = 'padding:5px 10px;border-bottom:1px solid #2d3147;vertical-align:top';
+  box.innerHTML = '<div style="font-size:16px;font-weight:600;margin-bottom:6px">Merge selected relations</div>' +
+    '<div style="font-size:12px;color:#aab;margin-bottom:10px">The references of all selected relations are added to the relation marked "Keep relation". Its number of references and sentences is recalculated.</div>' +
+    '<table style="border-collapse:collapse;width:100%;font-size:12px"><thead><tr style="color:#8899cc;text-align:left"><th style="' + td + '">Relation</th><th style="' + td + ';text-align:right">RelationNumberOfReferences</th><th style="' + td + ';text-align:center">Keep relation</th></tr></thead><tbody>' +
+    items.map(function(it, i) {
+      return '<tr><td style="' + td + '">' + escHtml(it.text) + '</td><td style="' + td + ';text-align:right">' + (it.hasRefs ? it.refs : '<span style="color:#7a8099">\u2014</span>') +
+        '</td><td style="' + td + ';text-align:center"><input type="radio" name="merge-keep-rel" value="' + i + '"' + (i === 0 ? ' checked' : '') + ' style="width:auto;margin:0"></td></tr>';
+    }).join('') + '</tbody></table>' +
+    '<label style="display:flex;align-items:center;gap:6px;font-size:12px;margin-top:12px;cursor:pointer"><input type="checkbox" id="merge-rel-del" checked style="width:auto;margin:0">Delete old relations (all selected relations except the one you keep are deleted from Neo4j and Postgres; cannot be reversed)</label>' +
+    '<div id="merge-rel-msg" style="font-size:12px;color:#e05560;min-height:16px;margin-top:8px"></div>' +
+    '<div style="display:flex;justify-content:flex-end;gap:8px;margin-top:8px"><button class="btn-ghost" id="merge-rel-cancel">Cancel</button><button class="btn-primary" id="merge-rel-go">Merge</button></div>';
+  bd.appendChild(box); document.body.appendChild(bd);
+  var close = function() { bd.remove(); };
+  box.querySelector('#merge-rel-cancel').onclick = close;
+  box.querySelector('#merge-rel-go').onclick = async function() {
+    var radio = box.querySelector('input[name="merge-keep-rel"]:checked');
+    var keep = items[radio ? parseInt(radio.value, 10) : 0];
+    var others = items.filter(function(it) { return it !== keep; });
+    var delOld = box.querySelector('#merge-rel-del').checked;
+    var goBtn = box.querySelector('#merge-rel-go'), msg = box.querySelector('#merge-rel-msg');
+    goBtn.disabled = true; msg.style.color = '#7a8099'; msg.textContent = 'Merging\u2026';
+    try {
+      var eids = await _resolveDbIds(items.map(function(it) { return it.cy; }));
+      items.forEach(function(it) { it.elementId = eids.get(it.cy.id()) || ''; });
+      var missing = items.filter(function(it) { return !it.elementId; });
+      if (missing.length) throw new Error(missing.length + ' of the selected relations were not found in the database.');
+      var r = await api('/api/curation/merge-relations', { anchorId: keep.elementId, mergeIds: others.map(function(it) { return it.elementId; }), deleteOld: delOld });
+      if (delOld) {
+        var gone = new Set(others.map(function(it) { return it.cy.id(); }));
+        var goneEles = cy.collection();
+        others.forEach(function(it) { goneEles = goneEles.union(it.cy); });
+        cy.remove(goneEles);
+        graphData.edges = graphData.edges.filter(function(e) { return !gone.has(String(e.id)); });
+      }
+      if (r.references != null) {
+        keep.cy.data('RelationNumberOfReferences', r.references); keep.cy.data('RelationNumberOfSentences', r.sentences);
+        var ge = graphData.edges.filter(function(x) { return String(x.id) === keep.cy.id(); })[0];
+        if (ge && ge.properties) { ge.properties.RelationNumberOfReferences = String(r.references); ge.properties.RelationNumberOfSentences = String(r.sentences); }
+        if (r.relationIds && ge && ge.properties) ge.properties.RelationID = r.relationIds;
+      }
+      updateStats(); markActiveTabDirty();
+      close();
+      showAlignHint('Merged ' + others.length + ' relation(s): ' + r.referencesCopied + ' reference row(s) added to the kept relation' + (delOld ? ', ' + r.relationsDeleted + ' relation(s) deleted.' : '.'));
+    } catch (err) {
+      goBtn.disabled = false; msg.style.color = '#e05560'; msg.textContent = 'Merge failed: ' + (err.message || err);
+    }
+  };
+}
+
+async function deleteSelectedFromDatabase() {
+  if (!cy || (currentRole !== 'user' && currentRole !== 'admin')) return;
+  var sel = cy.elements(':selected');
+  if (!sel.length) return;
+  var nodeIds = {}, relIds = {};
+  var eidMap = await _resolveDbIds(sel);
+  sel.nodes().forEach(function(n) { var id = eidMap.get(n.id()); if (id) nodeIds[String(id)] = true; });
+  sel.edges().forEach(function(e) { var id = eidMap.get(e.id()); if (id) relIds[String(id)] = true; });
+  var body = { nodeIds: Object.keys(nodeIds), relIds: Object.keys(relIds) };
+  try {
+    // how many nodes / relations really exist in the database: deleting a node also deletes every relation attached to it
+    var pv = await api('/api/curation/delete-selected/preview', body);
+    if (!pv.nodes && !pv.relations) { alert('None of the selected nodes or relations exists in the database.'); return; }
+    var ok = await _askYesNo('Delete from database',
+      'You are about to delete ' + pv.nodes + ' node' + (pv.nodes === 1 ? '' : 's') + ' and ' + pv.relations + ' relation' + (pv.relations === 1 ? '' : 's') +
+      ' from database. This operation cannot be reversed. Do you want to proceed?');
+    if (!ok) return;
+    setProgressMsg('\u23f3 Deleting from database\u2026');
+    var r = await api('/api/curation/delete-selected', body);
+    setProgressMsg(null);
+    deleteSelection();                              // the same items leave the graph view
+    showAlignHint('Deleted from database: ' + r.nodesDeleted + ' node(s), ' + r.relationsDeleted + ' relation(s), ' + r.referenceRowsDeleted + ' reference rows.');
+  } catch (err) {
+    setProgressMsg(null);
+    alert('Delete failed: ' + (err.message || err));
+  }
+}
+
+// View -> Remove unconnected nodes: nodes without any relation in the current graph
+function removeUnconnectedNodes() {
+  if (!cy) return;
+  var lone = cy.nodes().filter(function(n) { return n.connectedEdges().length === 0 && !n.isParent(); });
+  if (lone.length === 0) { showAlignHint('There are no unconnected nodes.'); return; }
+  pushUndo();
+  var ids = new Set(lone.map(function(n) { return n.id(); }));
+  var cnt = lone.length;
+  lone.remove();
+  graphData.nodes = graphData.nodes.filter(function(n) { return !ids.has(n.id); });
+  updateStats();
+  markActiveTabDirty();
+  showAlignHint('Removed ' + cnt + ' unconnected node' + (cnt === 1 ? '' : 's') + '.');
+}
+
 function deleteSelection() {
   if (!cy) return;
   var sel = cy.elements(':selected');
@@ -24344,13 +25813,17 @@ function llmsRenderProviders() {
   }
   _llmsProviderRows.forEach(function(row, idx) {
     var div = document.createElement('div');
-    div.style.cssText = 'display:grid;grid-template-columns:1fr 2fr auto;gap:8px;align-items:center;background:#252a40;border:1px solid #2a3050;border-radius:6px;padding:8px 10px';
+    div.style.cssText = 'display:grid;grid-template-columns:1fr 2fr 1fr auto;gap:8px;align-items:center;background:#252a40;border:1px solid #2a3050;border-radius:6px;padding:8px 10px';
     div.innerHTML =
       '<input type="text" placeholder="Name (e.g. Google Gemini)" value="' + escHtml(row.name) + '"' +
         ' oninput="_llmsUpdateRow(' + idx + ',\'name\',this.value)"' +
         ' style="background:#1e2235;border:1px solid #3a3f55;border-radius:4px;color:#e0e0e0;font-size:12px;padding:5px 8px;outline:none">' +
       '<input type="text" placeholder="Base URL (e.g. https://…/v1/)" value="' + escHtml(row.url) + '"' +
         ' oninput="_llmsUpdateRow(' + idx + ',\'url\',this.value)"' +
+        ' style="background:#1e2235;border:1px solid #3a3f55;border-radius:4px;color:#e0e0e0;font-size:12px;padding:5px 8px;outline:none">' +
+      '<input type="text" placeholder="Auth Header (optional), e.g. x-portkey-api-key" value="' + escHtml(row.auth_header || '') + '"' +
+        ' title="Name of the HTTP header that carries the API key. Leave empty for the standard Authorization: Bearer."' +
+        ' oninput="_llmsUpdateRow(' + idx + ',\'auth_header\',this.value)"' +
         ' style="background:#1e2235;border:1px solid #3a3f55;border-radius:4px;color:#e0e0e0;font-size:12px;padding:5px 8px;outline:none">' +
       '<button onclick="_llmsRemoveRow(' + idx + ')" style="background:none;border:none;color:#ff6b6b;cursor:pointer;font-size:18px;padding:0;line-height:1" title="Remove">×</button>';
     container.appendChild(div);
@@ -24365,7 +25838,7 @@ function _llmsRemoveRow(idx) {
   llmsRenderProviders();
 }
 function llmsAddProvider() {
-  _llmsProviderRows.push({ name: '', url: '' });
+  _llmsProviderRows.push({ name: '', url: '', auth_header: '' });
   llmsRenderProviders();
 }
 
@@ -24409,7 +25882,10 @@ async function openLLMSettings() {
 
     // Admin section
     if (currentRole === 'admin') {
-      _llmsProviderRows = _llmProviders.map(function(p) { return { name: p.name || '', url: p.url || '' }; });
+      // Edit only the admin-added providers (the server keeps default providers separately).
+      _llmsProviderRows = (data.custom_providers || []).map(function(p) {
+        return { name: p.name || '', url: p.url || '', auth_header: p.auth_header || '' };
+      });
       document.getElementById('llms-temperature').value = data.temperature !== undefined ? data.temperature : 0.2;
       document.getElementById('llms-top-p').value       = data.top_p      !== undefined ? data.top_p      : 0.9;
       document.getElementById('llms-json-mode').checked = !!data.json_mode;
@@ -24460,6 +25936,7 @@ async function llmsUserTestConnection() {
   var prov = _llmProviders.find(function(p) { return p.name === provName; }) || {};
   var cfg = {
     url:        prov.url || '',
+    auth_header: prov.auth_header || '',
     apikey:     document.getElementById('llms-user-apikey').value.trim(),
     model_name: document.getElementById('llms-user-model').value.trim(),
     temperature: parseFloat(document.getElementById('llms-user-temperature').value) || 0.2,
@@ -24492,7 +25969,8 @@ async function saveLLMSettings() {
   var prov = _llmProviders.find(function(p) { return p.name === provName; }) || {};
   _agentConfig.provider_name = provName;
   _agentConfig.url           = prov.url || _agentConfig.url || '';
-  _agentConfig.apikey        = (function(v) { return (v === '••••••••') ? '' : v; })(document.getElementById('llms-user-apikey').value.trim());
+  _agentConfig.auth_header   = prov.url ? (prov.auth_header || '') : (_agentConfig.auth_header || '');
+  _agentConfig.apikey       = (function(v) { return (v === '••••••••') ? '' : v; })(document.getElementById('llms-user-apikey').value.trim());
   _agentConfig.model_name    = document.getElementById('llms-user-model').value.trim();
   _agentConfig.temperature   = parseFloat(document.getElementById('llms-user-temperature').value) || 0.2;
   _agentConfig.top_p         = parseFloat(document.getElementById('llms-user-top-p').value) || 0.9;
@@ -24504,6 +25982,7 @@ async function saveLLMSettings() {
       url:           _agentConfig.url,
       apikey:        _agentConfig.apikey,
       model_name:    _agentConfig.model_name,
+      auth_header:   _agentConfig.auth_header || '',
       temperature:   _agentConfig.temperature,
       top_p:         _agentConfig.top_p,
       json_mode:     _agentConfig.json_mode,
@@ -24518,14 +25997,16 @@ async function saveLLMSettings() {
   // Admin: also save provider list + global defaults to server
   if (currentRole === 'admin') {
     var adminPayload = {
-      providers:   _llmsProviderRows.filter(function(r) { return r.name.trim() && r.url.trim(); }),
+      custom_providers: _llmsProviderRows.filter(function(r) { return r.name.trim() && r.url.trim(); })
+        .map(function(r) { return { name: r.name.trim(), url: r.url.trim(), auth_header: (r.auth_header || '').trim() }; }),
       temperature: parseFloat(document.getElementById('llms-temperature').value) || 0.2,
       top_p:       parseFloat(document.getElementById('llms-top-p').value) || 0.9,
       json_mode:   document.getElementById('llms-json-mode').checked,
     };
     try {
       await api('/api/settings/llm', adminPayload);
-      _llmProviders = adminPayload.providers.slice();
+      var fresh = await api('/api/settings/llm', null, 'GET');
+      _llmProviders = fresh.providers || _llmProviders;
     } catch(e) {
       errEl.textContent = 'Admin save failed: ' + e.message;
       errEl.style.display = 'block';
@@ -24542,6 +26023,7 @@ async function saveLLMSettings() {
   // left untouched because a key was already saved) as if it were a real key.
   var pushPayload = { model_name:  _agentConfig.model_name  || null,
                       url:         _agentConfig.url          || null,
+                      auth_header: _agentConfig.auth_header  || '',
                       temperature: _agentConfig.temperature,
                       top_p:       _agentConfig.top_p,
                       json_mode:   _agentConfig.json_mode    || false };
