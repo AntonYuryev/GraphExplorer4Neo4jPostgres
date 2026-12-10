@@ -11,6 +11,7 @@ const http = require('http');
 const rateLimit = require('express-rate-limit');
 const _crypto   = require('crypto');
 const FlexSearch = require('flexsearch');
+const GraphFormat = require('./public/lib/graph-format');   // THE graph JSON format (IDs as text)
 const { calcRelationId, myhash: _myhash, normalizeRelationIds: _normalizeRelationIdInputs, fetchAndMergeDbReferences: _fetchAndMergeDbReferences } = require('./public/lib/relation-id');
 
 // ── Log injection hardening (CodeQL: js/log-injection, CWE-117) ───────────────
@@ -525,6 +526,8 @@ function saveUsers(users) {
     if (url !== undefined) out.url           = url;
     if (key !== undefined) out.apikey        = key;
     if (mn  !== undefined) out.model_name    = mn;
+    const ah = s(llm.auth_header, MODEL_MAX);
+    if (ah  !== undefined) out.auth_header   = ah;
     if (typeof llm.temperature === 'number' && isFinite(llm.temperature)) out.temperature = llm.temperature;
     if (typeof llm.top_p       === 'number' && isFinite(llm.top_p))       out.top_p       = llm.top_p;
     if (typeof llm.json_mode   === 'boolean')                              out.json_mode   = llm.json_mode;
@@ -573,6 +576,12 @@ function authMiddleware(req, res, next) {
     return res.status(401).json({ error: 'Invalid or expired token' });
   }
   req.user = user;
+  // Sliding session: any authenticated request that finds less than 6 h left on the 12 h token hands back a fresh one in
+  // X-Auth-Token (the browser's api() swaps it in), so the login only expires after 12 h WITHOUT any request.
+  // (Before, the token expired 12 h after sign-in however busy the user was, except while an import/curation was polled.)
+  if (user.exp && user.exp - Math.floor(Date.now() / 1000) < 6 * 3600) {
+    res.set('X-Auth-Token', jwt.sign({ username: user.username, role: user.role }, JWT_SECRET, { expiresIn: '12h', algorithm: 'HS256' }));
+  }
   // Attach this user's own Neo4j/Postgres connection (lazily created, cached) so
   // every route can do `req.neo4j.driver.session({ database: req.neo4j.database })`
   // / `req.pg.pool.query(...)` + `req.pg.schema` instead of a single shared
@@ -629,11 +638,26 @@ function toPlain(val) {
     const out = Object.create(null); // null prototype prevents remote property injection
     for (const [k, v] of Object.entries(val)) {
       if (v === '_') continue;  // skip empty-marker properties
-      out[k] = toPlain(v);
+      // NodeID / RelationID(s) are always text in the graph format (lib/graph-format.js), however Neo4j stores them
+      out[k] = GraphFormat.ID_PROPS.includes(k) ? GraphFormat.idText(toPlain(v)) : toPlain(v);
     }
     return out;
   }
   return val;
+}
+
+// The ONLY serializers of Neo4j nodes / relationships into the graph format (see lib/graph-format.js)
+function nodeToJson(n) {
+  const id = n.identity.toString();
+  return { id, elementId: n.elementId || id, labels: n.labels, properties: toPlain(n.properties) };
+}
+function relToJson(r) {
+  const id = r.identity.toString();
+  return { id, elementId: r.elementId || id, type: r.type, startNodeId: r.start.toString(), endNodeId: r.end.toString(), properties: toPlain(r.properties) };
+}
+// The ONLY way an id of the graph format (text) goes back into a Cypher parameter: Neo4j compares integers with integers only.
+function neo4jId(v) {
+  return (typeof v === 'string' && /^-?\d+$/.test(v.trim())) ? neo4j.int(v.trim()) : v;
 }
 
 // Neo4j's RelationID property can be a scalar integer OR a list of integers —
@@ -707,26 +731,12 @@ function processValue(val, nodesMap, edgesMap) {
   if (ctor === 'Node') {
     const id = val.identity.toString();
     if (!nodesMap.has(id)) {
-      nodesMap.set(id, {
-        id,
-        elementId: val.elementId || id,
-        labels: val.labels,
-        properties: toPlain(val.properties)
-      });
+      nodesMap.set(id, nodeToJson(val));
     }
   } else if (ctor === 'Relationship') {
     const id = val.identity.toString();
-    const startId = val.start.toString();
-    const endId   = val.end.toString();
     if (!edgesMap.has(id)) {
-      edgesMap.set(id, {
-        id,
-        elementId: val.elementId || id,
-        type: val.type,
-        startNodeId: startId,
-        endNodeId: endId,
-        properties: toPlain(val.properties)
-      });
+      edgesMap.set(id, relToJson(val));
     }
     // Endpoint stubs are added in a post-processing step after all records
     // are iterated, so real node records encountered later in the same result
@@ -774,6 +784,9 @@ app.post('/api/auth/change-password', dbLimiter, authMiddleware, (req, res) => {
 });
 
 // Admin: list users
+// Keep-alive ping from the open browser tab (see _startKeepAlive in app.js): authMiddleware renews the token, nothing else happens.
+app.get('/api/auth/keepalive', dbLimiter, authMiddleware, (req, res) => res.json({ ok: true }));
+
 app.get('/api/auth/users', dbLimiter, authMiddleware, (req, res) => {
   if (req.user.role !== 'admin') return res.status(403).json({ error: 'Admin only' });
   const users = loadUsers();
@@ -2668,6 +2681,7 @@ app.get('/api/settings/my-llm', dbLimiter, authMiddleware, (req, res) => {
     provider_name: cfg.provider_name || '',
     url:           cfg.url           || '',
     model_name:    cfg.model_name    || '',
+    auth_header:   cfg.auth_header   || '',
     temperature:   cfg.temperature   !== undefined ? cfg.temperature : 0.2,
     top_p:         cfg.top_p         !== undefined ? cfg.top_p       : 0.9,
     json_mode:     cfg.json_mode     || false,
@@ -2694,6 +2708,7 @@ app.get('/api/settings/my-llm', dbLimiter, authMiddleware, (req, res) => {
     url:           llm.url || '',
     apikey:        '',  // never return actual key — client keeps it private or re-enters it
     model_name:    llm.model_name || '',
+    auth_header:   llm.auth_header || '',
     temperature:   llm.temperature !== undefined ? llm.temperature : 0.2,
     top_p:         llm.top_p !== undefined ? llm.top_p : 0.9,
     json_mode:     llm.json_mode || false,
@@ -2701,7 +2716,7 @@ app.get('/api/settings/my-llm', dbLimiter, authMiddleware, (req, res) => {
 });
 
 app.post('/api/settings/my-llm', dbLimiter, authMiddleware, (req, res) => {
-  const { provider_name, url, apikey, model_name, temperature, top_p, json_mode } = req.body || {};
+  const { provider_name, url, apikey, model_name, auth_header, temperature, top_p, json_mode } = req.body || {};
   const users = loadUsers();
   const u = users.find(x => x.username === req.user.username);
   if (!u) return res.status(404).json({ error: 'User not found' });
@@ -2711,6 +2726,7 @@ app.post('/api/settings/my-llm', dbLimiter, authMiddleware, (req, res) => {
     url:           typeof url === 'string' ? url.trim() : (current.url || ''),
     apikey:        (apikey && apikey !== '••••••••') ? String(apikey) : (current.apikey || ''),
     model_name:    (typeof model_name === 'string' && model_name.trim()) ? model_name.trim() : (current.model_name || ''),
+    auth_header:   typeof auth_header === 'string' ? auth_header.trim() : (current.auth_header || ''),
     temperature:   Number.isFinite(Number(temperature)) ? Number(temperature) : (current.temperature !== undefined ? current.temperature : 0.2),
     top_p:         Number.isFinite(Number(top_p))       ? Number(top_p)       : (current.top_p       !== undefined ? current.top_p       : 0.9),
     json_mode:     json_mode === true || json_mode === 'true',
@@ -2839,12 +2855,7 @@ app.post('/api/graph/enrich-by-urn', dbLimiter, authMiddleware, async (req, res)
       const node = record.get('n');
       const urnVal = node.properties[NEO4J_URN_PROP];
       if (urnVal) {
-        enriched[urnVal] = {
-          id: node.identity.toString(),
-          elementId: node.elementId || node.identity.toString(),
-          labels: node.labels,
-          properties: toPlain(node.properties)
-        };
+        enriched[urnVal] = nodeToJson(node);
       }
     });
     res.json(enriched);
@@ -2863,8 +2874,21 @@ app.post('/api/graph/enrich-by-urn', dbLimiter, authMiddleware, async (req, res)
 // otherwise both see "not cached yet" and both hit Postgres (and both log
 // "Sources cached"), the same in-flight-request pattern _fetchSchemaForConn
 // already uses for schema (_schemaFetchByDb) below.
-async function _fetchSourcesForSchema(pgPool, schema) {
+// The list is also kept in statistics_cache.json (key "pg|<host>:<port>/<db>:<schema>|sources", shared by
+// all users of that database) so a server restart does not run the slow DISTINCT query again; it is
+// recalculated by "Database -> Reload schema".
+function _sourcesStoreKey(username) {
+  const c = _resolvePgCfgForUser(username);
+  return 'pg|' + c.host + ':' + c.port + '/' + c.database + ':' + c.schema + '|sources';
+}
+
+async function _fetchSourcesForSchema(pgPool, schema, storeKey) {
   if (_sourcesCacheBySchema.has(schema)) return _sourcesCacheBySchema.get(schema);
+  const stored = storeKey && _statsStore[storeKey];
+  if (stored && Array.isArray(stored.data) && stored.data.length) {
+    _sourcesCacheBySchema.set(schema, stored.data);
+    return stored.data;
+  }
   if (_sourcesFetchByDb.has(schema)) return _sourcesFetchByDb.get(schema);
   const promise = (async () => {
     try {
@@ -2883,6 +2907,7 @@ async function _fetchSourcesForSchema(pgPool, schema) {
       if (sources.length > 0) {
         _sourcesCacheBySchema.set(schema, sources);
         console.log(`Sources cached [${schema}]: ${sources.length} sources`);
+        if (storeKey) { _statsStore[storeKey] = { data: sources, at: Date.now() }; _statsPersist(); }
       }
       return sources;
     } catch (err) {
@@ -2901,7 +2926,7 @@ async function _fetchSourcesForSchema(pgPool, schema) {
 // or on the next request after a settings save — see POST /api/settings/my-postgres).
 app.get('/api/references/sources', dbLimiter, authMiddleware, async (req, res) => {
   if (!req.pg || !req.pg.pool) return res.json([]);
-  res.json(await _fetchSourcesForSchema(req.pg.pool, req.pg.schema));
+  res.json(await _fetchSourcesForSchema(req.pg.pool, req.pg.schema, _sourcesStoreKey(req.user.username)));
 });
 
 // GET /api/references/count — total row count of the reference table for the
@@ -3249,7 +3274,7 @@ app.post('/api/nodes/connectivity', dbLimiter, authMiddleware, async (req, res) 
 
 // ─── Quick Node Search — exact Name/Alias lookup (menu bar, top-right) ────────
 // POST /api/nodes/search-by-name
-// Body: { names: [...] }  — one or more node names/aliases, matched
+// Body: { names: [...] }  — one or more node names/aliases (Name first, Alias only for names without a Name match), matched
 // case-insensitively (same query shape as Cypher.match_node_by_names() in
 // the Python ElsevierAPI). Not scoped to the current pathway — this can find
 // ANY node in the database. Returns plain nodes in the same shape
@@ -3263,12 +3288,19 @@ app.post('/api/nodes/search-by-name', dbLimiter, authMiddleware, async (req, res
     .slice(0, 200); // sane upper bound on one search
   if (!safeNames.length) return res.json({ nodes: [] });
 
-  const exactCypher = `
+  // Same order as Cypher.match_node_by_names(): every name is looked up by Name only; only the names without a Name match
+  // are then looked up among the Aliases.
+  const byNameCypher = `
     UNWIND $batch AS row
     MATCH (n)
     WHERE toLower(n.Name) = toLower(row)
-       OR toLower(row) IN [x IN coalesce(n.Alias, []) | toLower(x)]
-    RETURN DISTINCT n
+    RETURN row, n
+  `;
+  const byAliasCypher = `
+    UNWIND $batch AS row
+    MATCH (n)
+    WHERE toLower(row) IN [x IN coalesce(n.Alias, []) | toLower(x)]
+    RETURN row, n
   `;
 
   // Fallback when the exact match above finds nothing at all — a looser
@@ -3286,17 +3318,21 @@ app.post('/api/nodes/search-by-name', dbLimiter, authMiddleware, async (req, res
     LIMIT 200
   `;
 
-  const nodeToPlain = (n) => ({
-    id: n.identity.toString(),
-    elementId: n.elementId || n.identity.toString(),
-    labels: n.labels,
-    properties: toPlain(n.properties),
-  });
+  const nodeToPlain = nodeToJson;
 
   const session = req.neo4j.driver.session({ database: req.neo4j.database });
   try {
-    const exactResult = await session.run(exactCypher, { batch: safeNames });
-    let nodes = exactResult.records.map(rec => nodeToPlain(rec.get('n')));
+    const seen = new Set(), nodes0 = [];
+    const take = (records) => records.forEach(rec => {
+      const n = rec.get('n'), id = n.identity.toString();
+      if (!seen.has(id)) { seen.add(id); nodes0.push(nodeToPlain(n)); }
+    });
+    const nameResult = await session.run(byNameCypher, { batch: safeNames });
+    const matched = new Set(nameResult.records.map(rec => String(rec.get('row')).toLowerCase()));
+    take(nameResult.records);
+    const unmatched = safeNames.filter(n => !matched.has(n.toLowerCase()));
+    if (unmatched.length) take((await session.run(byAliasCypher, { batch: unmatched })).records);
+    let nodes = nodes0;
     let matchType = 'exact';
 
     if (!nodes.length && !exactOnly) {
@@ -3510,7 +3546,9 @@ app.post('/api/sql-query', dbLimiter, authMiddleware, async (req, res) => {
       // keyword checks above (e.g. a function with side effects) cannot change data.
       if (useTx) await client.query(isCreateIndex ? 'BEGIN' : 'BEGIN READ ONLY');
       if (qSchema) await client.query(`${useTx ? 'SET LOCAL' : 'SET'} search_path TO ${qSchema}, public`);
-      const result = await client.query(sql);
+      // asArrays: one array per row instead of an object keyed by column name, so two columns with the same name
+      // (e.g. reference.id and node.id in one query) both survive — used by SQL2Cypher
+      const result = await client.query(req.body.asArrays === true ? { text: sql, rowMode: 'array' } : sql);
       if (useTx) await client.query('COMMIT');
       res.json({ rows: result.rows, fields: result.fields.map(function(f) { return f.name; }) });
     } catch (err) {
@@ -4467,7 +4505,7 @@ function _doSpawnAgent() {
     stdio: ['ignore', 'pipe', 'pipe']
   });
   _agentProc.on('error', (err) => {
-    _agentReady = false;
+    _agentReady = false; _agentHasSchema.clear();
     _agentRestarting = false;
     console.error('[agent] failed to spawn:', String((err && err.message) || err));
     setTimeout(_startAgentService, 3000);
@@ -4475,7 +4513,7 @@ function _doSpawnAgent() {
   _agentProc.stdout.on('data', d => process.stdout.write('[agent] ' + d));
   _agentProc.stderr.on('data', d => process.stderr.write('[agent] ' + d));
   _agentProc.on('exit', (code) => {
-    _agentReady = false;
+    _agentReady = false; _agentHasSchema.clear();
     _agentRestarting = false;
     console.log(`[agent] process exited (code ${code})`);
     // Auto-restart after 5 s unless we killed it intentionally
@@ -4509,7 +4547,7 @@ function _doSpawnAgent() {
       clearInterval(poll);
       if (!_agentReady) {
         console.error(`[agent] startup timeout: /health did not become ready within ${AGENT_STARTUP_TIMEOUT_S}s; restarting sidecar`);
-        _agentReady = false;
+        _agentReady = false; _agentHasSchema.clear();
         _agentRestarting = false;
         try {
           if (_agentProc) _agentProc.kill();
@@ -4520,9 +4558,15 @@ function _doSpawnAgent() {
   }, 500);
 }
 
+// users whose schema the agent service holds (it keeps it in memory, per user: lost when the service restarts)
+const _agentHasSchema = new Set();
 function _pushSchemaToAgent(schema, neo4jConn, username, pgConn) {
-  if (!_agentReady) return;
-  if (!schema) return;
+  return new Promise((resolve) => {
+    _pushSchemaToAgentNow(schema, neo4jConn, username, pgConn, resolve);
+  });
+}
+function _pushSchemaToAgentNow(schema, neo4jConn, username, pgConn, done) {
+  if (!_agentReady || !schema) return done(false);
   const llmCfg = appSettings.llm || {};
   // neo4jConn/pgConn are the calling user's OWN connections (req.neo4j /
   // _resolvePgCfgForUser(username)) — NEVER fall back to the shared/admin
@@ -4573,9 +4617,15 @@ function _pushSchemaToAgent(schema, neo4jConn, username, pgConn) {
     }
   };
   const req = http.request(opts, r => {
-    if (r.statusCode === 200) console.log('[agent] schema pushed (' + schemaText.length + ' chars, pg=' + !!pgCfg + ')');
+    if (r.statusCode === 200) {
+      if (username) _agentHasSchema.add(username);
+      console.log('[agent] schema pushed (' + schemaText.length + ' chars, pg=' + !!pgCfg + ')');
+    }
+    r.resume();
+    done(r.statusCode === 200);
   });
   req.on('error', e => {
+    done(false);
     // Sanitized INLINE, directly as the console.warn() argument — not via an
     // intermediate variable one line above. CodeQL's static analysis for
     // this check does not reliably trace a sanitizing transformation across
@@ -4612,12 +4662,13 @@ function _pushLLMConfigToAgent(llmCfg) {
 // Intercept llm-config updates so settings.json stays in sync with the agent's
 // in-memory state — prevents _pushSchemaToAgent from reverting to the old model.
 app.post('/api/agent/llm-config', dbLimiter, authMiddleware, (req, res, next) => {
-  const { url, apikey, model_name, temperature, top_p, json_mode } = req.body || {};
+  const { url, apikey, model_name, auth_header, temperature, top_p, json_mode } = req.body || {};
   const existing = appSettings.llm || {};
   if (model_name && typeof model_name === 'string' && model_name.trim()) {
     existing.model_name = model_name.trim();
   }
   if (typeof url === 'string') existing.url = url.trim();
+  if (typeof auth_header === 'string') existing.auth_header = auth_header.trim();
   if (typeof apikey === 'string' && apikey) existing.apikey = apikey.trim();
   if (Number.isFinite(Number(temperature))) existing.temperature = Number(temperature);
   if (Number.isFinite(Number(top_p)))       existing.top_p       = Number(top_p);
@@ -4680,6 +4731,16 @@ app.all('/api/agent/*', dbLimiter, authMiddleware, async (req, res) => {
   }
   const agentPath = req.url.replace(/^\/api\/agent/, '');
 
+  // The agent keeps each user's schema in its own memory. The page pushes it (GET /api/graph/schema) only when it loads, so a
+  // service that started or restarted afterwards has none ("Database schema is loading..." although the schema is cached here).
+  // Push the cached schema now; nothing is read from the database (the cache of _fetchSchemaForConn answers).
+  if (!_agentHasSchema.has(req.user.username)) {
+    try {
+      const schema = await _fetchSchemaForConn(req.neo4j.driver, req.neo4j.database, req.neo4j.url);
+      if (schema) await _pushSchemaToAgent(schema, req.neo4j, req.user.username, _resolvePgCfgForUser(req.user.username));
+    } catch (e) { /* the request goes on; the agent answers that the schema is not loaded */ }
+  }
+
   // Enrich current_graph: inline refs (sync) then DB refs (async, server-side)
   if (req.body && agentPath.includes('/summarize-chat')) {
     const _tEnrich = Date.now();
@@ -4738,7 +4799,7 @@ app.all('/api/agent/*', dbLimiter, authMiddleware, async (req, res) => {
     // spot), so the literal .replace() chain has to live directly in the
     // console.error() argument list itself.
     console.error('[agent proxy] error:', String(e && e.message).replace(/[\r\n]+/g, ' '));
-    _agentReady = false;
+    _agentReady = false; _agentHasSchema.clear();
     // Kick the sidecar back up immediately if the upstream socket broke.
     // This covers cases where the process died after initial readiness.
     _startAgentService();
@@ -4800,10 +4861,24 @@ const _sourcesCacheBySchema = new Map();   // pgSchema key → string[] of disti
 const _schemaFetchByDb = new Map();  // dbName → in-flight Promise guard
 const _sourcesFetchByDb = new Map(); // pgSchema key → in-flight Promise guard (see _fetchSourcesForSchema)
 
-async function _fetchSchemaForConn(driver, database) {
+// The schema is also kept in statistics_cache.json (key "neo4j|<url>|<database>|schema", shared by all users
+// of the database), so after a server restart it is read from the file instead of queried again.
+// It is recalculated only by "Database -> Reload schema" (POST /api/graph/schema/reload).
+function _schemaStoreKey(url, database) { return 'neo4j|' + url + '|' + database + '|schema'; }
+
+async function _fetchSchemaForConn(driver, database, url) {
   if (_schemaCacheByDb.has(database)) return _schemaCacheByDb.get(database);
   if (_schemaFetchByDb.has(database))  return _schemaFetchByDb.get(database);
+  const stored = _statsStore[_schemaStoreKey(url, database)];
+  if (stored && stored.data && Array.isArray(stored.data.labels)) {
+    _schemaCacheByDb.set(database, stored.data);
+    return stored.data;
+  }
   const promise = _doFetchSchemaForConn(driver, database)
+    .then(schema => {
+      if (schema) { _statsStore[_schemaStoreKey(url, database)] = { data: schema, at: Date.now() }; _statsPersist(); }
+      return schema;
+    })
     .finally(() => _schemaFetchByDb.delete(database));
   _schemaFetchByDb.set(database, promise);
   return promise;
@@ -4860,9 +4935,28 @@ function _invalidateSchemaForDb(database) {
 // GET /api/graph/schema — returns { labels, relTypes, propKeys }
 // Uses the calling user's own Neo4j connection so the schema always matches
 // the database that user's queries actually run against.
+// POST /api/graph/schema/reload — drop the cached schema (memory + file) and read it from the database again.
+app.post('/api/graph/schema/reload', dbLimiter, authMiddleware, async (req, res) => {
+  try {
+    _invalidateSchemaForDb(req.neo4j.database);
+    if (req.pg && req.pg.schema) {   // the Postgres Source list is reloaded together with the schema
+      _sourcesCacheBySchema.delete(req.pg.schema);
+      delete _statsStore[_sourcesStoreKey(req.user.username)];
+    }
+    delete _statsStore[_schemaStoreKey(req.neo4j.url, req.neo4j.database)];
+    const schema = await _fetchSchemaForConn(req.neo4j.driver, req.neo4j.database, req.neo4j.url);
+    if (!schema) return res.status(503).json({ error: 'Could not read the schema from the database' });
+    _pushSchemaToAgent(schema, req.neo4j, req.user.username, _resolvePgCfgForUser(req.user.username));
+    res.json(schema);
+  } catch (err) {
+    console.error('schema reload error:', err.message);
+    res.status(500).json({ error: safeError(err) });
+  }
+});
+
 app.get('/api/graph/schema', dbLimiter, authMiddleware, async (req, res) => {
   try {
-    const schema = await _fetchSchemaForConn(req.neo4j.driver, req.neo4j.database);
+    const schema = await _fetchSchemaForConn(req.neo4j.driver, req.neo4j.database, req.neo4j.url);
     if (!schema) return res.status(503).json({ error: 'Schema not available yet' });
     // Push schema to Text2Cypher agent using THIS user's own Neo4j AND
     // Postgres credentials — never the shared admin credentials in
@@ -4890,7 +4984,15 @@ const _statsToNum = (v) => (v && typeof v.toNumber === 'function') ? v.toNumber(
 // statistics_cache.json so it survives a server restart. Each answer gets "cachedAt" (ms) = when it was calculated.
 const STATS_CACHE_FILE = path.join(__dirname, 'statistics_cache.json');
 let _statsStore = Object.create(null);   // key -> { data, at }
-try { _statsStore = Object.assign(Object.create(null), JSON.parse(fs.readFileSync(STATS_CACHE_FILE, 'utf8'))); } catch (e) { /* no cache yet */ }
+try {
+  const raw = JSON.parse(fs.readFileSync(STATS_CACHE_FILE, 'utf8'));
+  // older files keyed the entries "username|kind|scope|section": drop the username, keep the newest entry per key
+  for (const k of Object.keys(raw)) {
+    const nk = k.replace(/^[^|]*\|(?=(?:neo4j|pg)\|)/, '');
+    const cur = _statsStore[nk];
+    if (!cur || (raw[k] && raw[k].at > cur.at)) _statsStore[nk] = raw[k];
+  }
+} catch (e) { /* no cache yet */ }
 let _statsSaveTimer = null;
 function _statsPersist() {
   if (_statsSaveTimer) return;
@@ -4909,7 +5011,7 @@ function statsCache(kind, section) {
       const c = _resolvePgCfgForUser(req.user.username);
       scope = c.host + ':' + c.port + '/' + c.database + ':' + c.schema;
     }
-    const key = req.user.username + '|' + kind + '|' + scope + '|' + section;
+    const key = kind + '|' + scope + '|' + section;   // shared by all users of the same database
     if (req.query.refresh !== '1') {
       const hit = _statsStore[key];
       if (hit) return res.json(Object.assign({}, hit.data, { cachedAt: hit.at }));
@@ -5023,7 +5125,7 @@ app.get('/api/database/statistics/node-props', dbLimiter, authMiddleware, statsC
 // (reuses the existing cached schema fetch, which already computes this).
 app.get('/api/database/statistics/rel-props', dbLimiter, authMiddleware, statsCache('neo4j', 'rel-props'), async (req, res) => {
   try {
-    const schema = await _fetchSchemaForConn(req.neo4j.driver, req.neo4j.database);
+    const schema = await _fetchSchemaForConn(req.neo4j.driver, req.neo4j.database, req.neo4j.url);
     res.json({ relationPropertyKeys: (schema && schema.propKeys) || [] });
   } catch (err) {
     console.error('database/statistics/rel-props error:', err.message);
@@ -5676,6 +5778,624 @@ app.get('/api/import/rnef/progress', dbLimiter, authMiddleware, (req, res) => {
              messages: job.messages.slice(since - job.base), next: job.base + job.messages.length });
 });
 
+// ─── Ranking → Indications for targets ──────────────────────────────────────
+// The work is TargetIndicationsNeo4j.runIndications4targets(APIconfig, targets_config) (ResnetGraph/ElsevierAPI/api/ResnetAPI),
+// run by ranking_runner.py the way Import RNEF runs rnef_import_runner.py: APIconfig is built by _buildImportApiConfig()
+// (the same builder, so there is no second connection-settings mechanism) from THIS user's own connections and handed over
+// in a private job file that the runner deletes as soon as it has read it. Endpoints:
+//   GET  /api/ranking/config                        defaults for the dialog, read from targets_config.json on every call
+//   POST /api/ranking/indications/check             { targets } -> which of them exist in the database
+//   POST /api/ranking/indications/start             { targets_config } -> starts a background run (one per user)
+//   GET  /api/ranking/indications/progress?since=N  messages, state, and the list of result sheets when done
+//   POST /api/ranking/indications/stop
+//   GET  /api/ranking/indications/result?sheet=NAME one sheet as { columns, rows }
+//   GET  /api/ranking/indications/export            the .xlsx written by the runner (sheet "Input" + one sheet per tab)
+const RANKING_RUNNER      = process.env.RANKING_RUNNER || path.join(__dirname, 'ranking_runner.py');
+const RANKING_CONFIG_FILE = process.env.RANKING_TARGETS_CONFIG ||
+  path.join(__dirname, 'ResnetGraph', 'ElsevierAPI', 'api', 'ResnetAPI', 'targets_config.json');
+const RANKING_LOG_DIR     = path.join(LOGS_DIR, 'ranking_logs');
+// every successful run is kept: ranking_results/<user>_<targets>_<timestamp>/ with result.json, ranking.xlsx, graph.json, meta.json
+const RANKING_RESULTS_DIR = path.join(__dirname, 'ranking_results');
+const RANKING_MAX_TARGETS = 10;
+const RANKING_MAX_MSGS    = 5000;
+const _userRankingJobs    = new Map();   // username -> job
+const _stripAnsi = (s) => String(s).replace(/\x1b\[[0-9;]*[A-Za-z]/g, '');
+
+// Hard-coded fallbacks only for a missing/unreadable file; the file wins whenever it has the key.
+const _RANKING_FALLBACK = { indication_types: ['Disease', 'Virus', 'Pathogen'], add_bibliography: true, max_ontology_parent: 10, add_biomarker_indications: true, add_modulators_indications: false, add_cells_indications: false };
+function _readRankingDefaults() {
+  let file = {};
+  try { file = JSON.parse(fs.readFileSync(RANKING_CONFIG_FILE, 'utf8')); } catch (e) { /* use the fallbacks */ }
+  const pick = (k) => (file[k] !== undefined ? file[k] : _RANKING_FALLBACK[k]);
+  return {
+    indication_types: pick('indication_types'), add_bibliography: !!pick('add_bibliography'),
+    max_ontology_parent: pick('max_ontology_parent'),
+    add_biomarker_indications: !!pick('add_biomarker_indications'), add_modulators_indications: !!pick('add_modulators_indications'),
+    add_cells_indications: !!pick('add_cells_indications'),
+    // the example file's targets / partners are examples, not defaults of the dialog
+    targets: [], partner_names: [], partner_class: '', mode_of_action: -1,
+    maxTargets: RANKING_MAX_TARGETS, fromFile: Object.keys(file).length > 0,
+  };
+}
+
+// Validates / normalises the dialog's targets_config. Returns the dict handed to Indications4targets (keys exactly as in
+// targets_config.json) or throws an Error whose message is shown to the user.
+function _cleanRankingConfig(raw) {
+  raw = raw || {};
+  const strList = (v, what, max, maxLen) => {
+    if (v === undefined || v === null || v === '') return [];
+    if (!Array.isArray(v)) throw new Error(what + ' must be a list.');
+    const out = [], seen = new Set();
+    for (const x of v) {
+      const s = String(x).replace(/[\u0000-\u001f]/g, ' ').trim();
+      if (!s || seen.has(s.toLowerCase())) continue;
+      if (s.length > maxLen) throw new Error(what + ': "' + s.slice(0, 20) + '…" is too long.');
+      seen.add(s.toLowerCase()); out.push(s);
+    }
+    if (out.length > max) throw new Error(what + ': at most ' + max + ' values.');
+    return out;
+  };
+  const targets = strList(raw.targets, 'Targets', 1000, 200);
+  if (!targets.length) throw new Error('Enter at least one target.');
+  if (targets.length > RANKING_MAX_TARGETS) throw new Error('Enter at most ' + RANKING_MAX_TARGETS + ' targets.');
+  const types = strList(raw.indication_types, 'Indication types', 30, 60);
+  if (!types.length) throw new Error('Enter at least one indication type.');
+  if (types.some(t => !/^[A-Za-z][A-Za-z0-9_ -]*$/.test(t))) throw new Error('Indication types may contain only letters, digits, space, "_" and "-".');
+  const mrp = Number(raw.max_ontology_parent);
+  if (!Number.isInteger(mrp) || mrp < 0 || mrp > 100000) throw new Error('Max number of descendants must be an integer ≥ 0.');
+  const moa = Number(raw.mode_of_action);
+  if (![-1, 1].includes(moa)) throw new Error('Drug mode of action must be antagonist or agonist.');
+  const partnerClass = String(raw.partner_class || '').replace(/[\u0000-\u001f]/g, ' ').trim();
+  if (partnerClass.length > 60) throw new Error('Partner class is too long.');
+  // target_names: list of names, or {name: weight} (weight 0..1); partners: {target: {class: [names]}}; max_number_partners 1..5
+  const inT = new Set(targets.map(t => t.toLowerCase()));
+  const clean1 = (x) => String(x).replace(/[\u0000-\u001f]/g, ' ').trim();
+  let targetNames = targets;
+  if (raw.target_names && !Array.isArray(raw.target_names) && typeof raw.target_names === 'object') {
+    targetNames = {};
+    for (const [k, v] of Object.entries(raw.target_names)) {
+      const n = clean1(k), w = Number(v);
+      if (!inT.has(n.toLowerCase())) continue;
+      if (!isFinite(w) || w < 0 || w > 1) throw new Error('Weight of "' + n + '" must be a number from 0 to 1.');
+      targetNames[n] = w;
+    }
+  }
+  let partners;
+  if (raw.partners && typeof raw.partners === 'object' && !Array.isArray(raw.partners)) {
+    partners = {};
+    for (const [k, c2p] of Object.entries(raw.partners)) {
+      const n = clean1(k);
+      if (!inT.has(n.toLowerCase()) || !c2p || typeof c2p !== 'object') continue;
+      partners[n] = {};
+      for (const [pc, pn] of Object.entries(c2p)) partners[n][clean1(pc).slice(0, 60) || 'target_partner'] = strList(pn, 'Partners of ' + n, 100, 200);
+    }
+    if (!Object.keys(partners).length) partners = undefined;
+  }
+  const out = {
+    targets,
+    target_names: targetNames,
+    indication_types: types,
+    partner_names: strList(raw.partner_names, 'Partner names', 100, 200),
+    partner_class: partnerClass,
+    add_biomarker_indications: raw.add_biomarker_indications === true,
+    add_modulators_indications: raw.add_modulators_indications === true,
+    add_cells_indications: raw.add_cells_indications === true,
+    add_bibliography: raw.add_bibliography === true,
+    mode_of_action: moa,
+    max_ontology_parent: mrp,
+  };
+  if (partners) out.partners = partners;
+  else {
+    const mnp = raw.max_number_partners === undefined ? 5 : Number(raw.max_number_partners);
+    if (!Number.isInteger(mnp) || mnp < 1 || mnp > 5) throw new Error('Max number of partners must be from 1 to 5.');
+    out.max_number_partners = mnp;
+  }
+  return out;
+}
+
+function _rankingEnv() { return Object.assign({}, process.env, { PYTHONUNBUFFERED: '1', PYTHONIOENCODING: 'utf-8' }); }
+
+// Writes the private job file (credentials) and returns { jobFile, cleanup }.
+function _rankingJobFile(payload) {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rankjob-'));
+  const jobFile = path.join(tmpDir, 'job.json');
+  fs.writeFileSync(jobFile, JSON.stringify(payload), { mode: 0o600 });
+  return { jobFile, cleanup: () => { try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (e) {} } };
+}
+
+app.get('/api/ranking/config', dbLimiter, authMiddleware, (req, res) => res.json(_readRankingDefaults()));
+
+app.post('/api/ranking/indications/check', dbLimiter, authMiddleware, (req, res) => {
+  let targets;
+  try { targets = _cleanRankingConfig(Object.assign({}, _readRankingDefaults(), { targets: (req.body || {}).targets })).targets; }
+  catch (e) { return res.status(400).json({ error: e.message }); }
+  let apiConfig;
+  try { apiConfig = _buildImportApiConfig(req.user.username); } catch (e) { return res.status(400).json({ error: e.message }); }
+  const { jobFile, cleanup } = _rankingJobFile({ mode: 'check', APIconfig: apiConfig, targets_config: { targets } });
+  const child = spawn(PYTHON_CMD, ['-u', RANKING_RUNNER, jobFile], { cwd: __dirname, env: _rankingEnv() });
+  let out = '', done = false;
+  const finish = (status, body) => { if (done) return; done = true; clearTimeout(timer); cleanup(); res.status(status).json(body); };
+  const timer = setTimeout(() => { try { child.kill(); } catch (e) {} finish(504, { error: 'Checking the target names took too long. The database may be unreachable.' }); }, 3 * 60 * 1000);
+  child.stdout.on('data', (c) => { out += c.toString('utf8'); });
+  child.stderr.on('data', (c) => { out += c.toString('utf8'); });
+  child.on('error', (err) => finish(500, { error: `Could not start Python (${PYTHON_CMD}): ${err.message}` }));
+  child.on('close', () => {
+    const lines = out.split(/\r?\n/);
+    const err = lines.find(l => l.startsWith('@@ERROR '));
+    const chk = lines.find(l => l.startsWith('@@CHECK '));
+    try {
+      if (chk) return finish(200, JSON.parse(chk.slice(8)));
+      if (err) return finish(502, { error: JSON.parse(err.slice(8)).message });
+    } catch (e) { /* fall through */ }
+    console.error('[ranking] target check failed:', _stripAnsi(out).slice(-1500));
+    finish(502, { error: 'Could not check the target names (see the server log).' });
+  });
+});
+
+app.post('/api/ranking/indications/start', dbLimiter, authMiddleware, (req, res) => {
+  const username = req.user.username;
+  const existing = _userRankingJobs.get(username);
+  if (existing && existing.running) return res.status(409).json({ error: 'A ranking run is already in progress for your account.' });
+  let cfg, apiConfig;
+  try { cfg = _cleanRankingConfig((req.body || {}).targets_config); apiConfig = _buildImportApiConfig(username); }
+  catch (e) { return res.status(400).json({ error: e.message }); }
+
+  fs.mkdirSync(RANKING_LOG_DIR, { recursive: true });
+  const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14);
+  const safe = (t) => String(t).replace(/[^A-Za-z0-9_-]/g, '_');
+  const targetPart = cfg.targets.slice(0, 3).map(safe).join('-').slice(0, 40);
+  const logPath = path.join(RANKING_LOG_DIR, `ranking_${safe(username)}_${targetPart}_${stamp}.log`);   // the targets make the right log easy to find
+  const folder = `${safe(username)}_${targetPart}_${stamp}`;
+  const outDir = path.join(RANKING_RESULTS_DIR, folder);
+  fs.mkdirSync(outDir, { recursive: true });
+  const { jobFile, cleanup } = _rankingJobFile({ mode: 'run', APIconfig: apiConfig, targets_config: cfg, out_dir: outDir, log_file: logPath,
+    max_workers: Math.max(1, Math.min(16, parseInt(process.env.RANKING_MAX_WORKERS, 10) || 4)) });   // threads per parallel step; 1 = sequential
+
+  const job = { running: true, done: false, exitCode: null, error: null, errorInfo: null, sheets: null, outDir,
+                logFile: path.basename(logPath), targets: cfg.targets, moa: cfg.mode_of_action, messages: [], base: 0, startedAt: Date.now(), endedAt: null };
+  _userRankingJobs.set(username, job);
+  console.log(`[ranking] ${username}: start Indications for targets, config ${JSON.stringify(cfg)}`);   // no credentials in cfg
+  res.json({ started: true });
+
+  const child = spawn(PYTHON_CMD, ['-u', RANKING_RUNNER, jobFile], { cwd: __dirname, env: _rankingEnv() });
+  job.child = child;
+  const push = (line) => {
+    const text = _stripAnsi(line);
+    if (text.startsWith('@@RESULT ')) { try { job.sheets = JSON.parse(text.slice(9)).sheets; } catch (e) {} return; }
+    if (text.startsWith('@@ERROR '))  { try { job.errorInfo = JSON.parse(text.slice(8)); } catch (e) {} return; }
+    if (!text.trim()) return;
+    job.messages.push(text);
+    if (job.messages.length > RANKING_MAX_MSGS) { const drop = Math.floor(RANKING_MAX_MSGS / 4); job.messages.splice(0, drop); job.base += drop; }
+  };
+  const feeder = () => {
+    let buf = '';
+    return (chunk) => {
+      buf += chunk.toString('utf8');
+      let m;
+      while ((m = /\r\n|\n|\r/.exec(buf))) { push(buf.slice(0, m.index)); buf = buf.slice(m.index + m[0].length); }
+      if (buf.length > 4000) { push(buf); buf = ''; }
+    };
+  };
+  child.stdout.on('data', feeder());
+  child.stderr.on('data', feeder());
+  const finish = (code, err) => {
+    if (job.done) return;
+    job.running = false; job.done = true; job.exitCode = code; job.endedAt = Date.now(); job.child = null; cleanup();
+    job.folder = folder;
+    if (job.stopRequested) job.error = 'The ranking was stopped.';
+    else if (err) job.error = err;
+    else if (job.errorInfo) job.error = job.errorInfo.message;
+    else if (code !== 0) job.error = `The ranking script exited with code ${code}. See the log file ${job.logFile}.`;
+    if (job.error) { try { fs.rmSync(outDir, { recursive: true, force: true }); } catch (e) {} }   // nothing worth keeping
+    else { try { _writeRankingMeta(job, username, cfg); } catch (e) { console.error('[ranking] meta.json:', e.message); } }
+    console.log(`[ranking] ${username}: ${job.error ? 'FAILED: ' + job.error : 'finished'} after ${_fmtDuration(job.endedAt - job.startedAt)}`);
+  };
+  child.on('error', (err) => finish(-1, `Could not start Python (${PYTHON_CMD}): ${err.message}`));
+  child.on('close', (code) => finish(code, null));
+});
+
+
+// meta.json of a saved run: who, when, what was asked, what came out, and the concepts behind every RefCount column
+function _writeRankingMeta(job, username, cfg) {
+  let concepts = {};
+  try {
+    const g = JSON.parse(fs.readFileSync(path.join(job.outDir, 'graph.json'), 'utf8'));
+    for (const [ws, sh] of Object.entries(g.sheets || {})) concepts[ws] = sh.concepts || {};
+  } catch (e) { /* the run has no supporting graph */ }
+  const meta = {
+    user: username, targets: job.targets, folder: job.folder,
+    started: new Date(job.startedAt).toISOString(), finished: new Date(job.endedAt).toISOString(),
+    durationSeconds: Math.round((job.endedAt - job.startedAt) / 1000),
+    config: cfg, sheets: job.sheets || [], columnConcepts: concepts, logFile: job.logFile
+  };
+  fs.writeFileSync(path.join(job.outDir, 'meta.json'), JSON.stringify(meta, null, 2), 'utf8');
+}
+
+// saved runs: GET list, POST open (makes it the current result of the user), DELETE
+function _savedRankingDir(req, id) {
+  if (!/^[A-Za-z0-9_-]+$/.test(String(id || ''))) return null;
+  const dir = path.join(RANKING_RESULTS_DIR, String(id));
+  let meta;
+  try { meta = JSON.parse(fs.readFileSync(path.join(dir, 'meta.json'), 'utf8')); } catch (e) { return null; }
+  if (meta.user !== req.user.username && req.user.role !== 'admin') return null;
+  return { dir, meta };
+}
+
+app.get('/api/ranking/indications/saved', dbLimiter, authMiddleware, (req, res) => {
+  const out = [];
+  let names = [];
+  try { names = fs.readdirSync(RANKING_RESULTS_DIR); } catch (e) { /* nothing saved yet */ }
+  for (const id of names) {
+    const r = _savedRankingDir(req, id);
+    if (!r) continue;
+    const m = r.meta;
+    out.push({ id, user: m.user, targets: m.targets, started: m.started, durationSeconds: m.durationSeconds,
+               sheets: (m.sheets || []).map(s => s.name + ' (' + s.rows + ')').join(', ') });
+  }
+  out.sort((a, b) => String(b.started).localeCompare(String(a.started)));
+  res.json(out);
+});
+
+app.post('/api/ranking/indications/saved/open', dbLimiter, authMiddleware, (req, res) => {
+  const cur = _userRankingJobs.get(req.user.username);
+  if (cur && cur.running) return res.status(409).json({ error: 'A ranking run is in progress. Open the saved result when it is finished.' });
+  const r = _savedRankingDir(req, (req.body || {}).id);
+  if (!r) return res.status(404).json({ error: 'This saved ranking does not exist.' });
+  const m = r.meta;
+  const job = { running: false, done: true, exitCode: 0, error: null, errorInfo: null, sheets: m.sheets, outDir: r.dir, folder: m.folder,
+                logFile: m.logFile, targets: m.targets, moa: (m.config || {}).mode_of_action, messages: [], base: 0,
+                startedAt: Date.parse(m.started), endedAt: Date.parse(m.finished) };
+  _userRankingJobs.set(req.user.username, job);
+  res.json({ running: false, done: true, error: null, targets: job.targets, moa: job.moa, startedAt: job.startedAt, endedAt: job.endedAt,
+             sheets: job.sheets, logFile: job.logFile, messages: [], next: 0 });
+});
+
+app.delete('/api/ranking/indications/saved/:id', dbLimiter, authMiddleware, (req, res) => {
+  const r = _savedRankingDir(req, req.params.id);
+  if (!r) return res.status(404).json({ error: 'This saved ranking does not exist.' });
+  const cur = _userRankingJobs.get(req.user.username);
+  if (cur && cur.outDir === r.dir) _userRankingJobs.delete(req.user.username);
+  try { fs.rmSync(r.dir, { recursive: true, force: true }); } catch (e) { return res.status(500).json({ error: e.message }); }
+  res.json({ deleted: true });
+});
+
+app.get('/api/ranking/indications/progress', dbLimiter, authMiddleware, (req, res) => {
+  const job = _userRankingJobs.get(req.user.username);
+  if (!job) return res.json({ running: false, done: false, noJob: true });
+  const since = Math.max(parseInt(req.query.since, 10) || 0, job.base);
+  res.json({ running: job.running, done: job.done, error: job.error, errorInfo: job.errorInfo, targets: job.targets, moa: job.moa,
+             startedAt: job.startedAt, endedAt: job.endedAt, sheets: job.error ? null : job.sheets, logFile: job.logFile,
+             messages: job.messages.slice(since - job.base), next: job.base + job.messages.length });
+});
+
+app.post('/api/ranking/indications/stop', dbLimiter, authMiddleware, (req, res) => {
+  const job = _userRankingJobs.get(req.user.username);
+  if (!job || !job.running || !job.child) return res.json({ stopped: false });
+  job.stopRequested = true;
+  const pid = job.child.pid;
+  if (process.platform === 'win32') execFile('taskkill', ['/pid', String(pid), '/T', '/F'], () => {});
+  else { try { job.child.kill('SIGKILL'); } catch (e) {} }
+  res.json({ stopped: true });
+});
+
+function _rankingResultFile(req, name) {
+  const job = _userRankingJobs.get(req.user.username);
+  if (!job || !job.done || job.error || !job.outDir) return null;
+  const p = path.join(job.outDir, name);
+  return fs.existsSync(p) ? { job, p } : null;
+}
+
+// Big sheets (snippets: 100 000+ rows): sheets/<name>.pages/{rows.jsonl, offsets.bin, index.json} (ranking_paginate.py; the runner
+// writes them, older runs are converted the first time such a sheet is opened). Any page, in any sort order, is read by offsets.
+const _paginating = new Map();   // pagesDir -> Promise
+function _ensurePages(job, sname) {
+  const pdir = path.join(job.outDir, 'sheets', sname + '.pages');
+  const ready = () => fs.existsSync(path.join(pdir, 'index.json')) && fs.existsSync(path.join(pdir, 'rows.jsonl')) && fs.existsSync(path.join(pdir, 'offsets.bin'));
+  if (ready()) return Promise.resolve(pdir);
+  if (!fs.existsSync(path.join(job.outDir, 'sheets', sname + '.json')) && !fs.existsSync(path.join(pdir, 'index.json'))) return Promise.resolve(null);
+  if (!_paginating.has(pdir)) {
+    _paginating.set(pdir, new Promise((resolve) => {
+      const child = spawn(PYTHON_CMD, ['-u', path.join(__dirname, 'ranking_paginate.py'), job.outDir, sname], { cwd: __dirname, env: _rankingEnv() });
+      child.on('error', () => { _paginating.delete(pdir); resolve(null); });
+      child.on('close', (code) => { _paginating.delete(pdir); resolve(code === 0 && ready() ? pdir : null); });
+    }));
+  }
+  return _paginating.get(pdir);
+}
+function _readPagesIndex(pdir) { return JSON.parse(fs.readFileSync(path.join(pdir, 'index.json'), 'utf8')); }
+const _offsetsCache = new Map();
+function _offsets(pdir) {
+  if (!_offsetsCache.has(pdir)) {
+    const b = fs.readFileSync(path.join(pdir, 'offsets.bin'));
+    const a = new Float64Array(b.length / 8);
+    for (let i = 0; i < a.length; i++) a[i] = b.readDoubleLE(i * 8);
+    if (_offsetsCache.size > 6) _offsetsCache.delete(_offsetsCache.keys().next().value);
+    _offsetsCache.set(pdir, a);
+  }
+  return _offsetsCache.get(pdir);
+}
+function _readRows(pdir, from, to) {          // rows [from, to) in the stored order
+  const off = _offsets(pdir), n = off.length - 1;
+  from = Math.max(0, from); to = Math.min(n, to);
+  if (from >= to) return [];
+  const fd = fs.openSync(path.join(pdir, 'rows.jsonl'), 'r');
+  try {
+    const buf = Buffer.alloc(off[to] - off[from]);
+    fs.readSync(fd, buf, 0, buf.length, off[from]);
+    return buf.toString('utf8').split('\n').filter(Boolean).map(l => JSON.parse(l));
+  } finally { fs.closeSync(fd); }
+}
+function _readRowIds(pdir, ids) {            // arbitrary rows (sorted order): one small read per row
+  const off = _offsets(pdir);
+  const fd = fs.openSync(path.join(pdir, 'rows.jsonl'), 'r');
+  try {
+    return ids.map(id => {
+      const buf = Buffer.alloc(off[id + 1] - off[id]);
+      fs.readSync(fd, buf, 0, buf.length, off[id]);
+      return JSON.parse(buf.toString('utf8'));
+    });
+  } finally { fs.closeSync(fd); }
+}
+// same ordering as the viewer: blanks last (both directions), numbers numerically, text by a numeric-aware, case-insensitive compare
+const _collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+const _blank = (v) => v === null || v === undefined || v === '';
+function _cmpVals(x, y, dir) {
+  if (_blank(x)) return _blank(y) ? 0 : 1;
+  if (_blank(y)) return -1;
+  const r = (typeof x === 'number' && typeof y === 'number') ? x - y : _collator.compare(String(x), String(y));
+  return dir * r;
+}
+const _orders = new Map();                   // pdir|col|dir -> Promise<Int32Array> (row ids in sorted order)
+function _sortedOrder(pdir, col, dir) {
+  const key = pdir + '|' + col + '|' + dir;
+  if (!_orders.has(key)) {
+    const p = (async () => {
+      const vals = [];
+      const rl = require('readline').createInterface({ input: fs.createReadStream(path.join(pdir, 'rows.jsonl'), { encoding: 'utf8' }), crlfDelay: Infinity });
+      for await (const line of rl) {
+        if (!line) continue;
+        const v = JSON.parse(line)[col];
+        vals.push(typeof v === 'string' ? v.slice(0, 200) : v);
+      }
+      const ids = new Int32Array(vals.length);
+      for (let i = 0; i < ids.length; i++) ids[i] = i;
+      return Int32Array.from(Array.prototype.slice.call(ids).sort((a, b) => _cmpVals(vals[a], vals[b], dir) || (a - b)));
+    })();
+    p.catch(() => _orders.delete(key));
+    if (_orders.size > 12) _orders.delete(_orders.keys().next().value);
+    _orders.set(key, p);
+  }
+  return _orders.get(key);
+}
+const RANKING_PAGE_THRESHOLD = 5000;   // keep equal to ranking_paginate.PAGE_THRESHOLD
+
+app.get('/api/ranking/indications/result', dbLimiter, authMiddleware, async (req, res) => {
+  const r = _rankingResultFile(req, 'result.json');
+  if (!r) return res.status(404).json({ error: 'There is no ranking result. Run the ranking first.' });
+  try {
+    const sname = path.basename(String(req.query.sheet || ''));
+    const sfile = path.join(r.job.outDir, 'sheets', sname + '.json');
+    let whole = null;
+    try { whole = JSON.parse(fs.readFileSync(r.p, 'utf8')); } catch (e) { /* index is small */ }
+    const rowsInSheet = whole && whole.sheets && whole.sheets[sname] ? (typeof whole.sheets[sname].rows === 'number' ? whole.sheets[sname].rows : (whole.sheets[sname].rows || []).length) : 0;
+    if (sname && (fs.existsSync(path.join(r.job.outDir, 'sheets', sname + '.pages')) || rowsInSheet > RANKING_PAGE_THRESHOLD)) {
+      const pdir = await _ensurePages(r.job, sname);
+      if (!pdir) return res.status(500).json({ error: 'Could not prepare the pages of this sheet.' });
+      const idx = _readPagesIndex(pdir);
+      const size = idx.pageSize;
+      let page = Math.max(1, parseInt(req.query.page, 10) || 1);
+      const sortCol = req.query.sort !== undefined && req.query.sort !== '' ? parseInt(req.query.sort, 10) : -1;
+      const dir = parseInt(req.query.dir, 10) === 1 ? 1 : -1;
+      const sorting = Number.isInteger(sortCol) && sortCol >= 0 && sortCol < idx.columns.length;
+      const fid = String(req.query.filter || '');
+      let rows, total;
+      if (fid) {                                                   // rows selected by /result/filter (kept in memory)
+        const f = (r.job.filters || new Map()).get(fid);
+        if (!f) return res.status(404).json({ error: 'The filter has expired.' });
+        let list = f.rows;
+        if (sorting) {
+          const k = sortCol + '|' + dir;
+          if (!f.sorted) f.sorted = new Map();
+          if (!f.sorted.has(k)) f.sorted.set(k, list.slice().sort((a, b) => _cmpVals(a[sortCol], b[sortCol], dir)));
+          list = f.sorted.get(k);
+        }
+        total = list.length;
+        page = Math.min(page, Math.max(1, Math.ceil(total / size)));
+        rows = list.slice((page - 1) * size, page * size);
+      } else {
+        total = idx.total;
+        page = Math.min(page, idx.pages);
+        if (sorting) { const order = await _sortedOrder(pdir, sortCol, dir); rows = _readRowIds(pdir, Array.from(order.subarray((page - 1) * size, page * size))); }
+        else rows = _readRows(pdir, (page - 1) * size, page * size);
+      }
+      return res.json({ columns: idx.columns, rows, total, page, pages: Math.max(1, Math.ceil(total / size)), pageSize: size, pinned: idx.pinned, server: true });
+    }
+    if (sname && fs.existsSync(sfile)) return res.type('application/json').sendFile(sfile);   // small sheet: sent as it is
+    if (!r.job.resultCache) {
+      if (!whole || whole.sheetFiles) return res.status(404).json({ error: 'No such sheet.' });
+      r.job.resultCache = whole.sheets;   // runs from before the per-sheet files
+    }
+    const sheet = r.job.resultCache[String(req.query.sheet || '')];
+    if (!sheet) return res.status(404).json({ error: 'No such sheet.' });
+    res.json(sheet);
+  } catch (e) { res.status(500).json({ error: 'Could not read the ranking result: ' + e.message }); }
+});
+
+// Rows of a paged snippets sheet that belong to one cell: { sheet, keys: [relation keys] | null, indication } -> { id, total, pages }
+// (key = the two entity names sorted, relation type and lower-case effect, joined by \u0001, as built by the viewer;
+//  keys null = every row of the indication)
+app.post('/api/ranking/indications/result/filter', dbLimiter, authMiddleware, async (req, res) => {
+  const r = _rankingResultFile(req, 'result.json');
+  if (!r) return res.status(404).json({ error: 'There is no ranking result. Run the ranking first.' });
+  try {
+    const sname = path.basename(String((req.body || {}).sheet || ''));
+    const pdir = await _ensurePages(r.job, sname);
+    if (!pdir) return res.status(404).json({ error: 'No such sheet.' });
+    const idx = _readPagesIndex(pdir);
+    const col = (n) => idx.columns.findIndex(c => String(c).toLowerCase() === n);
+    const iC = col('concept'), iE = col('entity'), iT = col('reltype'), iF = col('effect'), iI = col('indication');
+    const allOfIndication = !Array.isArray(req.body.keys);
+    if (allOfIndication ? (iI < 0 || !req.body.indication) : (iC < 0 || iE < 0)) return res.status(400).json({ error: 'This sheet cannot be filtered.' });
+    const keys = new Set(allOfIndication ? [] : req.body.keys);
+    const indication = req.body.indication ? String(req.body.indication) : '';
+    const rows = [];
+    const rl = require('readline').createInterface({ input: fs.createReadStream(path.join(pdir, 'rows.jsonl'), { encoding: 'utf8' }), crlfDelay: Infinity });
+    for await (const line of rl) {
+      if (!line) continue;
+      const row = JSON.parse(line);
+      if (iI >= 0 && indication && String(row[iI]) !== indication) continue;
+      if (allOfIndication) { rows.push(row); continue; }
+      const n = [String(row[iC]), String(row[iE])].sort();
+      const key = n[0] + '\u0001' + n[1] + '\u0001' + String(iT >= 0 ? row[iT] || '' : '') + '\u0001' + String(iF >= 0 ? row[iF] || '' : '').toLowerCase();
+      if (keys.has(key)) rows.push(row);
+    }
+    if (!r.job.filters) r.job.filters = new Map();
+    if (r.job.filters.size >= 20) r.job.filters.delete(r.job.filters.keys().next().value);
+    const id = 'f' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+    r.job.filters.set(id, { rows });
+    res.json({ id, total: rows.length, pages: Math.max(1, Math.ceil(rows.length / idx.pageSize)) });
+  } catch (e) { res.status(500).json({ error: 'Could not filter the sheet: ' + e.message }); }
+});
+
+app.get('/api/ranking/indications/export', dbLimiter, authMiddleware, (req, res) => {
+  const r = _rankingResultFile(req, 'ranking.xlsx');
+  if (!r) return res.status(404).json({ error: 'There is no ranking result to export. Run the ranking first.' });
+  const base = 'Indications4targets_' + r.job.targets.slice(0, 3).join('_').replace(/[^A-Za-z0-9_-]/g, '') + '_' + new Date().toISOString().slice(0, 10);
+  res.download(r.p, base.slice(0, 100) + '.xlsx');
+});
+
+// The relations behind the RefCount cells (graph.json, written by the runner next to result.json):
+//   GET /api/ranking/indications/support                       -> { sheet: { snippets, columns: [RefCount columns with relations] } }
+//   GET /api/ranking/indications/cell?sheet=&column=&urn=      -> the relations of one cell: { nodes, edges, concepts, snippets }
+//   (urn = the URN column of the row; nodes/edges have the format of the graph of the App)
+function _rankingGraph(req) {
+  const r = _rankingResultFile(req, 'graph.json');
+  if (!r) return null;
+  if (!r.job.graphCache) {
+    const g = JSON.parse(fs.readFileSync(r.p, 'utf8'));
+    g.nodeById = new Map((g.nodes || []).map(n => [n.id, n]));
+    r.job.graphCache = g;
+  }
+  return r.job.graphCache;
+}
+
+app.get('/api/ranking/indications/support', dbLimiter, authMiddleware, (req, res) => {
+  try {
+    const g = _rankingGraph(req);
+    const out = {};
+    if (g) for (const [name, sh] of Object.entries(g.sheets || {})) out[name] = { snippets: sh.snippets, columns: Object.keys(sh.cells || {}) };
+    res.json(out);
+  } catch (e) { res.status(500).json({ error: 'Could not read the supporting graph: ' + e.message }); }
+});
+
+app.get('/api/ranking/indications/cell', dbLimiter, authMiddleware, async (req, res) => {
+  try {
+    const g = _rankingGraph(req);
+    if (!g) return res.status(404).json({ error: 'There is no supporting graph for this ranking result.' });
+    const sh = (g.sheets || {})[String(req.query.sheet || '')];
+    // column: a RefCount column; '*' = all columns of the row (Literature rank: direct and indirect evidence);
+    //         '@direct' = no recorded relations, only the input nodes, the indication and the database relations between them (Total Semantic refcount)
+    const colName = String(req.query.column || ''), rowUrn = String(req.query.urn || '');
+    const direct = colName === '@direct';
+    let idxs;
+    if (direct) idxs = [];
+    else if (colName === '*') idxs = Array.from(new Set(Object.values((sh && sh.cells) || {}).flatMap(c => (c && c[rowUrn]) || [])));
+    else idxs = sh && sh.cells && sh.cells[colName] && sh.cells[colName][rowUrn];
+    if (!direct && (!idxs || !idxs.length)) return res.status(404).json({ error: 'No relations were recorded for this cell.' });
+    const edges = idxs.map(i => g.edges[i]).filter(Boolean);
+    const ids = new Set();
+    edges.forEach(e => { ids.add(e.startNodeId); ids.add(e.endNodeId); });
+    const nodes = [...ids].map(id => g.nodeById.get(id)).filter(Boolean);
+    if (direct && req.neo4j) {                        // the indication of the row, looked up by its URN
+      const sess = req.neo4j.driver.session({ database: req.neo4j.database, defaultAccessMode: neo4j.session.READ });
+      try {
+        const r0 = await sess.run(`MATCH (n {\`${NEO4J_URN_PROP}\`: $urn}) WHERE n.NodeID IS NOT NULL RETURN n LIMIT 1`, { urn: rowUrn });
+        r0.records.forEach(rec => { const n = nodeToJson(rec.get('n')); n.id = 'n' + n.properties.NodeID; nodes.push(n); });
+        if (nodes.length) {                           // + its ontology children (the ranking counts the evidence of the children for the indication)
+          const r1 = await sess.run(`MATCH (p {\`${NEO4J_URN_PROP}\`: $urn}) MATCH (c)-[:is_a|part_of*1..20]->(p) WHERE c.NodeID IS NOT NULL RETURN DISTINCT c LIMIT 5000`, { urn: rowUrn });
+          r1.records.forEach(rec => { const n = nodeToJson(rec.get('c')); n.id = 'n' + n.properties.NodeID; if (!nodes.some(x => x.id === n.id)) { n._child = true; nodes.push(n); } });
+        }
+      } finally { await sess.close(); }
+      if (!nodes.length) return res.status(404).json({ error: 'The indication was not found in the database.' });
+    }
+    // ?input=1 ("Show as graph"): also the nodes the ranking started from (targets, variants, partners) and the database relations
+    // between them and the nodes of the cell. Columns scored by modulators or secreting cells hold no input node at all.
+    let inputAdded = 0, inputRelations = 0;
+    if (req.query.input === '1') {
+      let inList = Array.isArray(g.input) ? g.input.map(id => g.nodeById.get(id)).filter(Boolean) : [];
+      if (!inList.length && req.neo4j) {
+        // runs made before the input nodes were recorded: find the targets and partners of the run by name (Name first, then Alias)
+        try {
+          const m = _rankingResultFile(req, 'meta.json');
+          const cfg = m ? (JSON.parse(fs.readFileSync(m.p, 'utf8')).config || {}) : {};
+          const names = new Set([...(cfg.target_names ? (Array.isArray(cfg.target_names) ? cfg.target_names : Object.keys(cfg.target_names)) : (cfg.targets || [])), ...(cfg.partner_names || [])].filter(x => typeof x === 'string' && x));
+          const ps = cfg.partners && typeof cfg.partners === 'object' ? cfg.partners : {};
+          Object.values(ps).forEach(o => Object.values(o || {}).forEach(l => (l || []).forEach(x => names.add(x))));
+          if (names.size) {
+            const sess = req.neo4j.driver.session({ database: req.neo4j.database, defaultAccessMode: neo4j.session.READ });
+            try {
+              const left = new Set(names);
+              const r1 = await sess.run('MATCH (n) WHERE n.Name IN $names AND n.NodeID IS NOT NULL RETURN n', { names: [...names] });
+              r1.records.forEach(rec => { const n = nodeToJson(rec.get('n')); n.id = 'n' + n.properties.NodeID; inList.push(n); left.delete(n.properties.Name); });
+              if (left.size) {
+                const r2 = await sess.run('MATCH (n) WHERE n.NodeID IS NOT NULL AND any(a IN n.Alias WHERE a IN $names) RETURN n LIMIT 200', { names: [...left] });
+                r2.records.forEach(rec => { const n = nodeToJson(rec.get('n')); n.id = 'n' + n.properties.NodeID; if (!inList.some(x => x.id === n.id)) inList.push(n); });
+              }
+            } finally { await sess.close(); }
+          }
+        } catch (e) { console.warn('input nodes by name:', e.message); }
+      }
+      const have = new Set(nodes.map(n => n.id));
+      inList.filter(n => !have.has(n.id)).forEach(n => { nodes.push(n); inputAdded++; });
+      const inputSet = new Set(inList.map(n => n.id));
+      const ni = (n) => n.properties && n.properties.NodeID != null ? String(n.properties.NodeID) : null;
+      const inNodes = inList.filter(n => ni(n));
+      const cellNodes = nodes.filter(n => !inputSet.has(n.id) && ni(n));
+      if (inNodes.length && cellNodes.length && req.neo4j) {
+        const graphIdOf = new Map(nodes.map(n => [ni(n), n.id]));
+        const haveRel = new Set(edges.map(e => e.properties && e.properties.RelationID != null ? String(e.properties.RelationID) : '').filter(Boolean));
+        const session = req.neo4j.driver.session({ database: req.neo4j.database, defaultAccessMode: neo4j.session.READ });
+        try {
+          // NodeID (text in the graph format) -> element id, label by label (NodeID is looked up per label)
+          const resolve = async (list) => {
+            const byLabel = new Map();
+            list.forEach(n => { const l = (n.labels && n.labels[0]) || ''; if (l && isSafeSchemaIdent(l)) { if (!byLabel.has(l)) byLabel.set(l, []); byLabel.get(l).push(ni(n)); } });
+            const out = [];
+            for (const [l, ids] of byLabel) {
+              const r = await session.run('MATCH (n:' + quoteCypherIdent(l) + ') WHERE n.NodeID IN $ids RETURN elementId(n) AS eid', { ids: ids.map(neo4jId) });
+              r.records.forEach(rec => out.push(rec.get('eid')));
+            }
+            return out;
+          };
+          const ie = await resolve(inNodes), ce = await resolve(cellNodes);
+          if (ie.length && ce.length) {
+            const rr = await session.run(
+              `MATCH (c) WHERE elementId(c) IN $ce
+               MATCH (c)-[r]-(i) WHERE elementId(i) IN $ie
+               RETURN DISTINCT r, startNode(r).NodeID AS sNid, endNode(r).NodeID AS eNid LIMIT 5000`, { ce, ie });
+            rr.records.forEach(rec => {
+              const e = relToJson(rec.get('r'));
+              const rid = e.properties && e.properties.RelationID != null ? String(e.properties.RelationID) : '';
+              const s0 = graphIdOf.get(String(toPlain(rec.get('sNid')))), e0 = graphIdOf.get(String(toPlain(rec.get('eNid'))));
+              if (!s0 || !e0 || (rid && haveRel.has(rid))) return;
+              e.id = 'db' + e.id; e.startNodeId = s0; e.endNodeId = e0;     // the ids of the nodes of this graph
+              if (rid) haveRel.add(rid);
+              edges.push(e); inputRelations++;
+            });
+          }
+        } finally { await session.close(); }
+      }
+    }
+    if (direct) {                                     // children without a relation to the input nodes stay out of the graph
+      const used = new Set();
+      edges.forEach(e => { used.add(e.startNodeId); used.add(e.endNodeId); });
+      for (let i = nodes.length - 1; i >= 0; i--) if (nodes[i]._child && !used.has(nodes[i].id)) nodes.splice(i, 1);
+      nodes.forEach(n => { delete n._child; });
+    }
+    res.json({ nodes, edges, concepts: (sh.concepts || {})[String(req.query.column)] || [], snippets: sh.snippets, inputAdded, inputRelations });
+  } catch (e) { res.status(500).json({ error: 'Could not read the supporting graph: ' + e.message }); }
+});
+
 // ─── Database → Curate ──────────────────────────────────────────────────────
 // Runs ResnetGraph/scripts/Neo4j/GraphCurator.cypher against the current user's Neo4j database.
 // The file is ONE query made of many parts joined by UNION; the parts are split here and run one
@@ -6316,6 +7036,8 @@ app.post('/api/curation/write-relation', dbLimiter, authMiddleware, async (req, 
     // RelationID must be passed as a Neo4j integer (not a JS string) so the
     // MERGE key matches the integer type stored in the database.
     // neo4j.int() safely handles values outside JS Number precision (> 2^53).
+    // NodeID is text in the graph format (lib/graph-format.js) but an integer in Neo4j: neo4jId() converts it.
+    const srcNodeId = neo4jId(sourceNode.nodeId), tgtNodeId = neo4jId(targetNode.nodeId);
     const relIdInt          = neo4j.int(canonicalRelationId);
     const effectiveRelIdInt = neo4j.int(effectiveRelId);
 
@@ -6333,7 +7055,7 @@ app.post('/api/curation/write-relation', dbLimiter, authMiddleware, async (req, 
                id(a) AS aId, elementId(a) AS aEid,
                id(b) AS bId, elementId(b) AS bEid
       `;
-      params = { srcId: sourceNode.nodeId, tgtId: targetNode.nodeId,
+      params = { srcId: srcNodeId, tgtId: tgtNodeId,
                  effectiveRelId: effectiveRelIdInt, username, relProps };
     } else {
       cypher = `
@@ -6349,7 +7071,7 @@ app.post('/api/curation/write-relation', dbLimiter, authMiddleware, async (req, 
                id(a) AS aId, elementId(a) AS aEid,
                id(b) AS bId, elementId(b) AS bEid
       `;
-      params = { srcId: sourceNode.nodeId, tgtId: targetNode.nodeId,
+      params = { srcId: srcNodeId, tgtId: tgtNodeId,
                  relId: relIdInt, username, relProps };
     }
     const result = await session.run(cypher, params);
@@ -6431,6 +7153,38 @@ app.post('/api/curation/write-relation', dbLimiter, authMiddleware, async (req, 
       } finally { client.release(); }
     }
 
+    // RelationNumberOfSentences / RelationNumberOfReferences are calculated here from the relation's rows in Postgres, the same
+    // way as PostgresAPI.select_refcounts() (Database -> Update relations): sentences = rows with a snippet (msrc), references =
+    // distinct DOIs, else PMIDs, PII, Embase, PUI, else titles.
+    let outProps = rec.get('r').properties;
+    if (req.pg && req.pg.pool) {
+      try {
+        const cnt = await req.pg.pool.query(
+          `SELECT COUNT(*)::int AS n,
+                  COUNT(unique_id) FILTER (WHERE msrc IS NOT NULL)::int AS sentences,
+                  (CASE WHEN COUNT(doi) > 0 THEN COUNT(DISTINCT doi)
+                        WHEN COUNT(pmid) > 0 THEN COUNT(DISTINCT pmid)
+                        WHEN COUNT(pii) > 0 THEN COUNT(DISTINCT pii)
+                        WHEN COUNT(embase) > 0 THEN COUNT(DISTINCT embase)
+                        WHEN COUNT(pui) > 0 THEN COUNT(DISTINCT pui)
+                        ELSE COUNT(DISTINCT title) END)::int AS refs
+           FROM ${req.pg.schema}.reference WHERE id = $1::bigint`, [effectiveRelId]);
+        const c = cnt.rows[0] || { n: 0, sentences: 0, refs: 0 };
+        const hasCounts = outProps.RelationNumberOfSentences != null || outProps.RelationNumberOfReferences != null;
+        // a relation without any reference rows in Postgres keeps the counts it already has (e.g. Reaxys); a new one gets 0
+        if (c.n > 0 || !hasCounts) {
+          const upd = await session.run(
+            `MATCH ()-[r]->() WHERE elementId(r) = $eid
+             SET r.RelationNumberOfSentences = $sentences, r.RelationNumberOfReferences = $refs
+             RETURN r`,
+            { eid: rec.get('eid'), sentences: neo4j.int(c.sentences), refs: neo4j.int(c.refs) });
+          if (upd.records.length) outProps = upd.records[0].get('r').properties;
+        }
+      } catch (cntErr) {
+        console.error('write-relation: could not update the reference counts:', cntErr.message);
+      }
+    }
+
     res.json({
       success: true,
       elementId:             rec.get('eid'),
@@ -6440,7 +7194,7 @@ app.post('/api/curation/write-relation', dbLimiter, authMiddleware, async (req, 
       targetNodeInternalId:  rec.get('bId').toString(),
       sourceElementId:       rec.get('aEid'),
       targetElementId:       rec.get('bEid'),
-      properties:            toPlain(rec.get('r').properties)
+      properties:            toPlain(outProps)
     });
   } catch (err) {
     console.error('write-relation error:', err.message);
@@ -6448,6 +7202,402 @@ app.post('/api/curation/write-relation', dbLimiter, authMiddleware, async (req, 
   } finally { await session.close(); }
 });
 
+
+// POST /api/curation/delete-relation  — body { relationIds: [...] }: deletes the relation(s) with these RelationIDs from Neo4j
+// and their reference rows from Postgres (used by "Save to Database" -> "Delete old relation from database").
+app.post('/api/curation/delete-relation', dbLimiter, authMiddleware, async (req, res) => {
+  if (req.user.role !== 'user' && req.user.role !== 'admin')
+    return res.status(403).json({ error: 'Curation requires User or Admin role.' });
+  const ids = _normalizeRelationIdInputs(Array.isArray((req.body || {}).relationIds) ? req.body.relationIds.slice(0, 50) : []);
+  if (!ids.length) return res.status(400).json({ error: 'relationIds must contain at least one numeric RelationID' });
+  const session = req.neo4j.driver.session({ database: req.neo4j.database });
+  try {
+    // RelationID is an integer property (indexed): the ids are converted with neo4j.int, as in write-relation
+    const del = await session.run(
+      'MATCH ()-[r]->() WHERE r.RelationID IN $ids DELETE r RETURN count(r) AS deleted',
+      { ids: ids.map(i => neo4j.int(i)) });
+    const neo4jDeleted = del.records.length ? del.records[0].get('deleted').toNumber() : 0;
+    let pgDeleted = 0;
+    if (req.pg && req.pg.pool) {
+      const r = await req.pg.pool.query(`DELETE FROM ${req.pg.schema}.reference WHERE id = ANY($1::bigint[])`, [ids]);
+      pgDeleted = r.rowCount || 0;
+    }
+    console.log(`[curation] ${req.user.username}: deleted relation(s) ${ids.join(',')}: ${neo4jDeleted} in Neo4j, ${pgDeleted} reference rows in Postgres`);
+    res.json({ success: true, neo4jDeleted, pgDeleted });
+  } catch (err) {
+    console.error('delete-relation error:', err.message);
+    res.status(500).json({ error: safeError(err) });
+  } finally { await session.close(); }
+});
+
+// Graph items that did not come straight from a Neo4j query (e.g. the graph of "Show as graph" in the ranking results) have no Neo4j element id.
+// POST /api/curation/resolve-ids { rels:[{elementId, relationIds:[..], sNid, sLabel, eNid, eLabel}], nodes:[{elementId, nodeId, label}] }
+//   -> { rels:[elementId|null], nodes:[elementId|null] } : a real element id is kept; otherwise the item is found by its properties
+//      (relation: RelationID between its two nodes; node: NodeID with its label).
+const _NEO_EID = /^\d+:[0-9a-fA-F-]{36}:\d+$/;
+app.post('/api/curation/resolve-ids', dbLimiter, authMiddleware, async (req, res) => {
+  const body = req.body || {};
+  const rels = (Array.isArray(body.rels) ? body.rels : []).slice(0, 5000), nodes = (Array.isArray(body.nodes) ? body.nodes : []).slice(0, 5000);
+  const session = req.neo4j.driver.session({ database: req.neo4j.database, defaultAccessMode: neo4j.session.READ });
+  try {
+    const lab = (l) => (typeof l === 'string' && isSafeSchemaIdent(l)) ? ':' + quoteCypherIdent(l) : '';
+    const outNodes = [];
+    for (const n of nodes) {
+      const e = n && n.elementId != null ? String(n.elementId) : '';
+      if (_NEO_EID.test(e)) { outNodes.push(e); continue; }
+      const id = n && n.nodeId != null ? String(n.nodeId) : '';
+      if (!/^-?\d+$/.test(id)) { outNodes.push(null); continue; }
+      const r = await session.run(`MATCH (x${lab(n.label)} {NodeID: $id}) RETURN elementId(x) AS eid LIMIT 1`, { id: neo4j.int(id) });
+      outNodes.push(r.records.length ? r.records[0].get('eid') : null);
+    }
+    const outRels = [];
+    for (const x of rels) {
+      const e = x && x.elementId != null ? String(x.elementId) : '';
+      if (_NEO_EID.test(e)) { outRels.push(e); continue; }
+      const ids = (Array.isArray(x && x.relationIds) ? x.relationIds : []).map(String).filter(v => /^-?\d+$/.test(v));
+      if (!ids.length || !/^-?\d+$/.test(String(x.sNid)) || !/^-?\d+$/.test(String(x.eNid))) { outRels.push(null); continue; }
+      const r = await session.run(
+        `MATCH (a${lab(x.sLabel)} {NodeID: $s})-[r]-(b${lab(x.eLabel)} {NodeID: $e})
+         WHERE any(v IN reduce(acc = [], y IN [r.RelationID] | acc + y) WHERE v IN $ids)
+         RETURN elementId(r) AS eid LIMIT 1`, { s: neo4j.int(String(x.sNid)), e: neo4j.int(String(x.eNid)), ids: ids.map(v => neo4j.int(v)) });
+      outRels.push(r.records.length ? r.records[0].get('eid') : null);
+    }
+    res.json({ rels: outRels, nodes: outNodes });
+  } catch (err) {
+    console.error('resolve-ids error:', err.message);
+    res.status(500).json({ error: safeError(err) });
+  } finally { await session.close(); }
+});
+
+// ─── Database -> Delete selected from database ────────────────────────────────
+// Body { nodeIds: [elementId], relIds: [elementId] } (Neo4j element ids of the selected graph items). Deleting a node also
+// deletes every relation attached to it. Postgres: the reference rows of every deleted relation (by RelationID).
+function _deleteSelectionIds(body) {
+  const clean = (a) => (Array.isArray(a) ? a : []).map(String).filter(x => x && x.length < 200).slice(0, 20000);
+  return { nodeIds: Array.from(new Set(clean((body || {}).nodeIds))), relIds: Array.from(new Set(clean((body || {}).relIds))) };
+}
+// all relations that go: the selected ones and those attached to the selected nodes -> Map(elementId -> RelationID property)
+async function _relationsToDelete(session, nodeIds, relIds) {
+  const rels = new Map();
+  if (relIds.length) {
+    const r = await session.run('MATCH ()-[r]->() WHERE elementId(r) IN $ids RETURN elementId(r) AS id, r.RelationID AS rid', { ids: relIds });
+    r.records.forEach(rec => rels.set(rec.get('id'), rec.get('rid')));
+  }
+  if (nodeIds.length) {
+    const r = await session.run('MATCH (n) WHERE elementId(n) IN $ids MATCH (n)-[r]-() RETURN DISTINCT elementId(r) AS id, r.RelationID AS rid', { ids: nodeIds });
+    r.records.forEach(rec => rels.set(rec.get('id'), rec.get('rid')));
+  }
+  return rels;
+}
+
+app.post('/api/curation/delete-selected/preview', dbLimiter, authMiddleware, async (req, res) => {
+  if (req.user.role !== 'user' && req.user.role !== 'admin')
+    return res.status(403).json({ error: 'Curation requires User or Admin role.' });
+  const { nodeIds, relIds } = _deleteSelectionIds(req.body);
+  if (!nodeIds.length && !relIds.length) return res.json({ nodes: 0, relations: 0 });
+  const session = req.neo4j.driver.session({ database: req.neo4j.database, defaultAccessMode: neo4j.session.READ });
+  try {
+    let nodes = 0;
+    if (nodeIds.length) {
+      const r = await session.run('MATCH (n) WHERE elementId(n) IN $ids RETURN count(n) AS c', { ids: nodeIds });
+      nodes = r.records[0].get('c').toNumber();
+    }
+    const rels = await _relationsToDelete(session, nodeIds, relIds);
+    res.json({ nodes, relations: rels.size });
+  } catch (err) {
+    console.error('delete-selected preview error:', err.message);
+    res.status(500).json({ error: safeError(err) });
+  } finally { await session.close(); }
+});
+
+app.post('/api/curation/delete-selected', dbLimiter, authMiddleware, async (req, res) => {
+  if (req.user.role !== 'user' && req.user.role !== 'admin')
+    return res.status(403).json({ error: 'Curation requires User or Admin role.' });
+  const { nodeIds, relIds } = _deleteSelectionIds(req.body);
+  if (!nodeIds.length && !relIds.length) return res.status(400).json({ error: 'Nothing is selected.' });
+  const session = req.neo4j.driver.session({ database: req.neo4j.database });
+  try {
+    const rels = await _relationsToDelete(session, nodeIds, relIds);
+    const allRelIds = Array.from(rels.keys());
+    let relsDeleted = 0, nodesDeleted = 0;
+    for (let i = 0; i < allRelIds.length; i += 5000) {
+      const r = await session.run('MATCH ()-[r]->() WHERE elementId(r) IN $ids DELETE r RETURN count(r) AS c', { ids: allRelIds.slice(i, i + 5000) });
+      relsDeleted += r.records[0].get('c').toNumber();
+    }
+    if (nodeIds.length) {
+      const r = await session.run('MATCH (n) WHERE elementId(n) IN $ids DETACH DELETE n RETURN count(n) AS c', { ids: nodeIds });
+      nodesDeleted = r.records[0].get('c').toNumber();
+    }
+    // Postgres: the references of the deleted relations (RelationID is an integer or a list of integers)
+    const pgIds = new Set();
+    rels.forEach(rid => { _normalizeRelationIdInputs(Array.isArray(rid) ? rid.map(x => toPlain(x)) : (rid == null ? [] : [toPlain(rid)])).forEach(x => pgIds.add(x)); });
+    let pgDeleted = 0;
+    if (pgIds.size && req.pg && req.pg.pool) {
+      const list = Array.from(pgIds);
+      for (let i = 0; i < list.length; i += 5000) {
+        const r = await req.pg.pool.query(`DELETE FROM ${req.pg.schema}.reference WHERE id = ANY($1::bigint[])`, [list.slice(i, i + 5000)]);
+        pgDeleted += r.rowCount || 0;
+      }
+    }
+    console.log(`[curation] ${req.user.username}: deleted ${nodesDeleted} node(s), ${relsDeleted} relation(s) from Neo4j, ${pgDeleted} reference rows from Postgres`);
+    res.json({ success: true, nodesDeleted, relationsDeleted: relsDeleted, referenceRowsDeleted: pgDeleted });
+  } catch (err) {
+    console.error('delete-selected error:', err.message);
+    res.status(500).json({ error: safeError(err) });
+  } finally { await session.close(); }
+});
+
+// ─── Database -> Merge selected entities ──────────────────────────────────────
+// Body { anchorId, mergeIds: [..] } (Neo4j element ids). Every relation of the merged nodes is moved to the anchor; its RelationID
+// is recalculated for the new endpoint (the ID is a hash of the endpoints' NodeIDs, the type and the properties, see
+// lib/relation-id.js) and its reference rows in Postgres follow (reference.id). Relations between the merged nodes themselves
+// (and to the anchor) are dropped with their references. The names/aliases of the merged nodes become aliases of the anchor.
+// The merged nodes are then deleted from Neo4j and from the Postgres node table. Neo4j and Postgres are written in transactions
+// that are committed together at the end (Postgres is committed last).
+const _MERGE_NONDIRECTIONAL = new Set(['Binding', 'CellExpression', 'FunctionalAssociation', 'Metabolization', 'Paralog']);
+app.post('/api/curation/merge-nodes', dbLimiter, authMiddleware, async (req, res) => {
+  if (req.user.role !== 'user' && req.user.role !== 'admin')
+    return res.status(403).json({ error: 'Curation requires User or Admin role.' });
+  const body = req.body || {};
+  const anchorId = typeof body.anchorId === 'string' ? body.anchorId : '';
+  const mergeIds = Array.from(new Set((Array.isArray(body.mergeIds) ? body.mergeIds : []).map(String).filter(x => x && x !== anchorId))).slice(0, 200);
+  if (!anchorId || !mergeIds.length) return res.status(400).json({ error: 'Select an anchor entity and at least one more entity.' });
+
+  const session = req.neo4j.driver.session({ database: req.neo4j.database });
+  const tx = session.beginTransaction();
+  let pgClient = null, pgOpen = false;
+  const done = async (fn) => { try { await fn(); } catch (e) { /* already closed */ } };
+  try {
+    // ── the nodes ──
+    const nr = await tx.run('MATCH (n) WHERE elementId(n) IN $ids RETURN elementId(n) AS eid, n', { ids: [anchorId, ...mergeIds] });
+    const nodes = new Map();
+    nr.records.forEach(rec => nodes.set(rec.get('eid'), rec.get('n')));
+    if (!nodes.has(anchorId) || mergeIds.some(id => !nodes.has(id)))
+      throw Object.assign(new Error('Some of the selected entities were not found in the database.'), { status: 404 });
+    const nid = (n) => { const v = n.properties.NodeID; return v == null ? null : String(toPlain(v)); };
+    if ([anchorId, ...mergeIds].some(id => !nid(nodes.get(id))))
+      throw Object.assign(new Error('Every selected entity needs a NodeID.'), { status: 400 });
+    const anchor = nodes.get(anchorId), anchorNid = nid(anchor);
+    const inSet = new Set([anchorId, ...mergeIds]);
+
+    // ── the relations of the merged nodes ──
+    const rr = await tx.run(
+      `MATCH (m)-[r]-(x) WHERE elementId(m) IN $mids
+       RETURN DISTINCT elementId(r) AS rid, r, type(r) AS t,
+              elementId(startNode(r)) AS sEid, elementId(endNode(r)) AS eEid,
+              startNode(r).NodeID AS sNid, endNode(r).NodeID AS eNid`, { mids: mergeIds });
+    const lc = (o, key) => { const k = Object.keys(o).find(x => x.toLowerCase() === key); return k === undefined ? '' : (Array.isArray(o[k]) ? o[k][0] : o[k]); };
+    const redirects = [];                 // { t, kind: 'out'|'in', xEid, newRelId, props, oldRelId }
+    const dropRelIds = new Set();         // RelationIDs (text) of relations that disappear: their references are deleted
+    const idMoves = new Map();            // old RelationID (text) -> new RelationID (text)
+    rr.records.forEach(rec => {
+      const r = rec.get('r'), t = rec.get('t');
+      const sEid = rec.get('sEid'), eEid = rec.get('eEid');
+      const sNid = String(toPlain(rec.get('sNid'))), eNid = String(toPlain(rec.get('eNid')));
+      const rawId = r.properties.RelationID;
+      const oldIds = rawId == null ? [] : (Array.isArray(rawId) ? rawId : [rawId]).map(x => String(toPlain(x)));
+      if (inSet.has(sEid) && inSet.has(eEid)) { oldIds.forEach(i => dropRelIds.add(i)); return; }   // between merged nodes: a loop on the anchor
+      const startMerged = inSet.has(sEid);
+      const newS = startMerged ? anchorNid : sNid, newE = startMerged ? eNid : anchorNid;
+      const xEid = startMerged ? eEid : sEid;
+      const props = Object.assign({}, r.properties);
+      let newRelId = rawId;
+      if (!Array.isArray(rawId) && rawId != null) {                   // a list-valued RelationID (merged relation) is kept as it is
+        const nondir = _MERGE_NONDIRECTIONAL.has(t) || r.properties.directed === false;
+        const calc = calcRelationId({
+          inref: nondir ? [] : [newS], outref: nondir ? [] : [newE], inoutref: nondir ? [newS, newE] : [],
+          control_type: t, ontology: String(lc(r.properties, 'ontology') || ''), relationship: String(lc(r.properties, 'relationship') || ''),
+          effect: String(lc(r.properties, 'effect') || ''), mechanism: String(lc(r.properties, 'mechanism') || '')
+        });
+        newRelId = neo4j.int(String(calc));
+        props.RelationID = newRelId;
+        if (String(calc) !== oldIds[0]) idMoves.set(oldIds[0], String(calc));
+      }
+      redirects.push({ t, kind: startMerged ? 'out' : 'in', xEid, newRelId, props });
+    });
+
+    // ── Postgres first (not committed yet): references follow their relations ──
+    if (req.pg && req.pg.pool) {
+      pgClient = await req.pg.pool.connect();
+      await pgClient.query('BEGIN'); pgOpen = true;
+      const sch = req.pg.schema;
+      if (dropRelIds.size) await pgClient.query(`DELETE FROM ${sch}.reference WHERE id = ANY($1::bigint[])`, [Array.from(dropRelIds)]);
+      const moves = Array.from(idMoves.entries());
+      for (let i = 0; i < moves.length; i += 5000) {
+        const chunk = moves.slice(i, i + 5000);
+        await pgClient.query(
+          `UPDATE ${sch}.reference r SET id = v.new_id FROM (SELECT unnest($1::bigint[]) AS old_id, unnest($2::bigint[]) AS new_id) v WHERE r.id = v.old_id`,
+          [chunk.map(c => c[0]), chunk.map(c => c[1])]);
+      }
+      await pgClient.query(`DELETE FROM ${sch}.node WHERE id = ANY($1::bigint[])`, [mergeIds.map(id => nid(nodes.get(id)))]);
+    }
+
+    // ── Neo4j: create the moved relations on the anchor, update the aliases, delete the merged nodes ──
+    const created = [];                   // { eid, relId } of the relations now on the anchor (their counts are refreshed below)
+    const groups = new Map();
+    redirects.forEach(x => { const k = x.t + '\u0000' + x.kind; if (!groups.has(k)) groups.set(k, []); groups.get(k).push(x); });
+    for (const [k, list] of groups) {
+      const [t, kind] = k.split('\u0000');
+      if (!isSafeSchemaIdent(t)) throw new Error('Unsafe relation type: ' + t);
+      const pattern = kind === 'out' ? `(a)-[r2:${quoteCypherIdent(t)} {RelationID: row.newId}]->(x)` : `(x)-[r2:${quoteCypherIdent(t)} {RelationID: row.newId}]->(a)`;
+      for (let i = 0; i < list.length; i += 2000) {
+        const rows = list.slice(i, i + 2000).map(x => ({ xid: x.xEid, newId: x.newRelId, props: x.props }));
+        const cr = await tx.run(
+          `UNWIND $rows AS row
+           MATCH (a) WHERE elementId(a) = $aid
+           MATCH (x) WHERE elementId(x) = row.xid
+           MERGE ${pattern}
+           ON CREATE SET r2 += row.props
+           RETURN elementId(r2) AS eid, row.newId AS rid`, { rows, aid: anchorId });
+        cr.records.forEach(rec => { const v = rec.get('rid'); if (!Array.isArray(v) && v != null) created.push({ eid: rec.get('eid'), relId: String(toPlain(v)) }); });
+      }
+    }
+    const names = new Set(), seen = new Set();
+    const addName = (v) => { const sv = String(v).trim(); if (sv && !seen.has(sv.toLowerCase())) { seen.add(sv.toLowerCase()); names.add(sv); } };
+    [anchor.properties.Name].concat(anchor.properties.Alias || []).forEach(v => v != null && addName(v));
+    const aliasList = [];
+    names.forEach(n => { if (n.toLowerCase() !== String(anchor.properties.Name || '').toLowerCase()) aliasList.push(n); });
+    const before = new Set(aliasList.map(x => x.toLowerCase()));
+    mergeIds.forEach(id => {
+      const p = nodes.get(id).properties;
+      [p.Name].concat(Array.isArray(p.Alias) ? p.Alias : (p.Alias != null ? [p.Alias] : [])).forEach(v => {
+        if (v == null) return;
+        const sv = String(v).trim();
+        if (sv && sv.toLowerCase() !== String(anchor.properties.Name || '').toLowerCase() && !before.has(sv.toLowerCase())) { before.add(sv.toLowerCase()); aliasList.push(sv); }
+      });
+    });
+    await tx.run('MATCH (a) WHERE elementId(a) = $aid SET a.Alias = $alias', { aid: anchorId, alias: aliasList });
+    const dr = await tx.run('MATCH (m) WHERE elementId(m) IN $mids DETACH DELETE m RETURN count(m) AS c', { mids: mergeIds });
+    const nodesDeleted = dr.records[0].get('c').toNumber();
+
+    await tx.commit();
+    if (pgOpen) { await pgClient.query('COMMIT'); pgOpen = false; }
+
+    // ── RelationNumberOfSentences / RelationNumberOfReferences of the moved relations (same rules as write-relation) ──
+    let countsUpdated = 0;
+    if (created.length && req.pg && req.pg.pool) {
+      try {
+        const ids = Array.from(new Set(created.map(c => c.relId)));
+        const cnt = new Map();
+        for (let i = 0; i < ids.length; i += 5000) {
+          const q = await req.pg.pool.query(
+            `SELECT id::text AS id, COUNT(unique_id) FILTER (WHERE msrc IS NOT NULL)::int AS sentences,
+                    (CASE WHEN COUNT(doi) > 0 THEN COUNT(DISTINCT doi) WHEN COUNT(pmid) > 0 THEN COUNT(DISTINCT pmid)
+                          WHEN COUNT(pii) > 0 THEN COUNT(DISTINCT pii) WHEN COUNT(embase) > 0 THEN COUNT(DISTINCT embase)
+                          WHEN COUNT(pui) > 0 THEN COUNT(DISTINCT pui) ELSE COUNT(DISTINCT title) END)::int AS refs
+             FROM ${req.pg.schema}.reference WHERE id = ANY($1::bigint[]) GROUP BY id`, [ids.slice(i, i + 5000)]);
+          q.rows.forEach(r => cnt.set(r.id, r));
+        }
+        const rows = created.filter(c => cnt.has(c.relId)).map(c => ({ eid: c.eid, s: neo4j.int(cnt.get(c.relId).sentences), f: neo4j.int(cnt.get(c.relId).refs) }));
+        for (let i = 0; i < rows.length; i += 5000) {
+          const u = await session.run(
+            `UNWIND $rows AS row MATCH ()-[r]->() WHERE elementId(r) = row.eid
+             SET r.RelationNumberOfSentences = row.s, r.RelationNumberOfReferences = row.f RETURN count(r) AS c`, { rows: rows.slice(i, i + 5000) });
+          countsUpdated += u.records[0].get('c').toNumber();
+        }
+      } catch (cErr) { console.error('merge-nodes: could not refresh the reference counts:', cErr.message); }
+    }
+    console.log(`[curation] ${req.user.username}: merged ${mergeIds.length} node(s) into ${anchorNid}: ${redirects.length} relation(s) moved, ${dropRelIds.size} dropped, ${idMoves.size} RelationID(s) changed`);
+    res.json({ success: true, nodesDeleted, relationsMoved: redirects.length, relationsDropped: dropRelIds.size, aliasesAdded: aliasList.length });
+  } catch (err) {
+    await done(() => tx.rollback());
+    if (pgOpen) await done(() => pgClient.query('ROLLBACK'));
+    console.error('merge-nodes error:', err.message);
+    res.status(err.status || 500).json({ error: err.status ? err.message : safeError(err) });
+  } finally {
+    if (pgClient) pgClient.release();
+    await session.close();
+  }
+});
+
+// POST /api/curation/merge-relations { anchorId, mergeIds, deleteOld }   (element ids of the relations)
+// The references (Postgres rows) of the other relations are copied to the anchor relation (new unique_id, rows that exist already are
+// skipped). With deleteOld the other relations are deleted from Neo4j and their references from Postgres. The counts of the anchor are refreshed.
+app.post('/api/curation/merge-relations', dbLimiter, authMiddleware, async (req, res) => {
+  if (req.user.role !== 'user' && req.user.role !== 'admin')
+    return res.status(403).json({ error: 'Curation requires User or Admin role.' });
+  const body = req.body || {};
+  const anchorId = typeof body.anchorId === 'string' ? body.anchorId : '';
+  const mergeIds = Array.from(new Set((Array.isArray(body.mergeIds) ? body.mergeIds : []).map(String).filter(x => x && x !== anchorId))).slice(0, 200);
+  const deleteOld = body.deleteOld !== false;
+  if (!anchorId || !mergeIds.length) return res.status(400).json({ error: 'Select an anchor relation and at least one more relation.' });
+
+  const session = req.neo4j.driver.session({ database: req.neo4j.database });
+  const tx = session.beginTransaction();
+  let pgClient = null, pgOpen = false;
+  const done = async (fn) => { try { await fn(); } catch (e) { /* already closed */ } };
+  try {
+    const rr = await tx.run('MATCH ()-[r]->() WHERE elementId(r) IN $ids RETURN elementId(r) AS eid, r.RelationID AS rid', { ids: [anchorId, ...mergeIds] });
+    const relId = new Map();
+    rr.records.forEach(rec => relId.set(rec.get('eid'), rec.get('rid')));
+    if (!relId.has(anchorId) || mergeIds.some(id => !relId.has(id)))
+      throw Object.assign(new Error('Some of the selected relations were not found in the database.'), { status: 404 });
+    const idList = (v) => v == null ? [] : (Array.isArray(v) ? v : [v]).map(x => String(toPlain(x)));
+    const anchorRaw = relId.get(anchorId);
+    const anchorIsList = Array.isArray(anchorRaw);
+    const anchorIds = idList(anchorRaw);
+    if (!anchorIds.length || mergeIds.some(id => !idList(relId.get(id)).length))
+      throw Object.assign(new Error('Every selected relation needs a RelationID.'), { status: 400 });
+    const otherIds = Array.from(new Set(mergeIds.flatMap(id => idList(relId.get(id))).filter(x => !anchorIds.includes(x))));
+    // anchor with a list of RelationIDs: the RelationIDs of the other relations are added to the list (their references stay where they are);
+    // anchor with a single RelationID: the references of all RelationIDs of the other relations are copied to it
+    const newList = anchorIsList ? anchorIds.concat(otherIds) : null;
+    const countIds = anchorIsList ? newList : anchorIds;
+
+    let copied = 0, refsDeleted = 0, counts = null;
+    if (req.pg && req.pg.pool) {
+      pgClient = await req.pg.pool.connect();
+      await pgClient.query('BEGIN'); pgOpen = true;
+      const sch = req.pg.schema;
+      if (!anchorIsList && otherIds.length) {
+        const rows = (await pgClient.query(`SELECT * FROM ${sch}.reference WHERE id = ANY($1::bigint[])`, [otherIds])).rows;
+        const anchorRid = anchorIds[0], anchorBig = BigInt(anchorRid);
+        for (const ref of rows) {
+          const cols = Object.keys(ref).filter(k => k !== 'id' && k !== 'unique_id' && k !== 'unique_ref' && ref[k] != null && ref[k] !== '');
+          const uid = _computeRefUniqueId(ref, anchorBig);
+          const dup = await pgClient.query(`SELECT 1 FROM ${sch}.reference WHERE unique_id = $1 LIMIT 1`, [uid.toString()]);
+          if (dup.rowCount > 0) continue;
+          const uref = _computeUniqueRef(ref, uid);
+          const allCols = ['id', 'unique_id', 'unique_ref', ...cols];
+          const vals = [anchorRid, uid.toString(), uref, ...cols.map(k => ref[k])];
+          await pgClient.query(`INSERT INTO ${sch}.reference (${allCols.map(c => `"${c}"`).join(', ')}) VALUES (${vals.map((_, i) => '$' + (i + 1)).join(', ')})`, vals);
+          copied++;
+        }
+        if (deleteOld) refsDeleted = (await pgClient.query(`DELETE FROM ${sch}.reference WHERE id = ANY($1::bigint[])`, [otherIds])).rowCount;
+      }
+      const q = await pgClient.query(
+        `SELECT COUNT(unique_id) FILTER (WHERE msrc IS NOT NULL)::int AS sentences,
+                (CASE WHEN COUNT(doi) > 0 THEN COUNT(DISTINCT doi) WHEN COUNT(pmid) > 0 THEN COUNT(DISTINCT pmid)
+                      WHEN COUNT(pii) > 0 THEN COUNT(DISTINCT pii) WHEN COUNT(embase) > 0 THEN COUNT(DISTINCT embase)
+                      WHEN COUNT(pui) > 0 THEN COUNT(DISTINCT pui) ELSE COUNT(DISTINCT title) END)::int AS refs
+         FROM ${sch}.reference WHERE id = ANY($1::bigint[])`, [countIds]);
+      if (q.rows.length) counts = q.rows[0];
+    }
+    if (newList)
+      await tx.run('MATCH ()-[r]->() WHERE elementId(r) = $id SET r.RelationID = $ids', { id: anchorId, ids: newList.map(neo4jId) });
+    if (counts)
+      await tx.run('MATCH ()-[r]->() WHERE elementId(r) = $id SET r.RelationNumberOfSentences = $s, r.RelationNumberOfReferences = $f',
+                   { id: anchorId, s: neo4j.int(counts.sentences), f: neo4j.int(counts.refs) });
+    let relationsDeleted = 0;
+    if (deleteOld) {
+      const dr = await tx.run('MATCH ()-[r]->() WHERE elementId(r) IN $ids DELETE r RETURN count(r) AS c', { ids: mergeIds });
+      relationsDeleted = dr.records[0].get('c').toNumber();
+    }
+    await tx.commit();
+    if (pgOpen) { await pgClient.query('COMMIT'); pgOpen = false; }
+    console.log(`[curation] ${req.user.username}: merged ${mergeIds.length} relation(s) into ${anchorIds.join(',')}: ${copied} reference row(s) copied, ${relationsDeleted} relation(s) deleted`);
+    res.json({ success: true, referencesCopied: copied, referenceRowsDeleted: refsDeleted, relationsDeleted, relationIds: newList,
+               sentences: counts ? counts.sentences : null, references: counts ? counts.refs : null });
+  } catch (err) {
+    await done(() => tx.rollback());
+    if (pgOpen) await done(() => pgClient.query('ROLLBACK'));
+    console.error('merge-relations error:', err.message);
+    res.status(err.status || 500).json({ error: err.status ? err.message : safeError(err) });
+  } finally {
+    if (pgClient) pgClient.release();
+    await session.close();
+  }
+});
 
 // POST /api/graph/ontology-children
 // Body: { nodeParams: [{label: string, urn: string}, ...] }
@@ -6645,12 +7795,7 @@ app.post('/api/graph/find-drugs-report', dbLimiter, authMiddleware, async (req, 
     RETURN d, collect({target: p, rel: r}) AS links
   `;
 
-  const nodeToPlain = (n) => ({
-    id: n.identity.toString(),
-    elementId: n.elementId || n.identity.toString(),
-    labels: n.labels,
-    properties: toPlain(n.properties),
-  });
+  const nodeToPlain = nodeToJson;
 
   const session = req.neo4j.driver.session({ database: req.neo4j.database });
   let groups;
@@ -6668,14 +7813,7 @@ app.post('/api/graph/find-drugs-report', dbLimiter, authMiddleware, async (req, 
         if (!targetsById.has(pid)) targetsById.set(pid, nodeToPlain(p));
         const eid = r.identity.toString();
         if (!edgesById.has(eid)) {
-          edgesById.set(eid, {
-            id: eid,
-            elementId: r.elementId || eid,
-            type: r.type,
-            startNodeId: r.start.toString(),
-            endNodeId: r.end.toString(),
-            properties: toPlain(r.properties),
-          });
+          edgesById.set(eid, relToJson(r));
         }
         _relationIdsOf(r).forEach(rid => relIdSet.add(rid));
       });
@@ -6874,12 +8012,7 @@ app.post('/api/graph/common-neighbors-report', dbLimiter, authMiddleware, async 
     RETURN d, collect({target: p, rel: r}) AS links
   `;
 
-  const nodeToPlain = (n) => ({
-    id: n.identity.toString(),
-    elementId: n.elementId || n.identity.toString(),
-    labels: n.labels,
-    properties: toPlain(n.properties),
-  });
+  const nodeToPlain = nodeToJson;
   const relIdsOf = (r) => {
     const raw = r.properties && r.properties.RelationID;
     if (raw == null) return [];
@@ -6903,14 +8036,7 @@ app.post('/api/graph/common-neighbors-report', dbLimiter, authMiddleware, async 
         if (!targetsById.has(pid)) targetsById.set(pid, nodeToPlain(p));
         const eid = r.identity.toString();
         if (!edgesById.has(eid)) {
-          edgesById.set(eid, {
-            id: eid,
-            elementId: r.elementId || eid,
-            type: r.type,
-            startNodeId: r.start.toString(),
-            endNodeId: r.end.toString(),
-            properties: toPlain(r.properties),
-          });
+          edgesById.set(eid, relToJson(r));
         }
         _relationIdsOf(r).forEach(rid => relIdSet.add(rid));
       });
@@ -7171,12 +8297,7 @@ app.post('/api/graph/explore-relations-report', dbLimiter, authMiddleware, async
     }
   }
 
-  const nodeToPlain = (n) => ({
-    id: n.identity.toString(),
-    elementId: n.elementId || n.identity.toString(),
-    labels: n.labels,
-    properties: toPlain(n.properties),
-  });
+  const nodeToPlain = nodeToJson;
   const relIdsOf = (r) => {
     const raw = r.properties && r.properties.RelationID;
     if (raw == null) return [];
@@ -7202,14 +8323,7 @@ app.post('/api/graph/explore-relations-report', dbLimiter, authMiddleware, async
         if (!targetsById.has(pid)) targetsById.set(pid, nodeToPlain(p));
         const eid = r.identity.toString();
         if (!edgesById.has(eid)) {
-          edgesById.set(eid, {
-            id: eid,
-            elementId: r.elementId || eid,
-            type: r.type,
-            startNodeId: r.start.toString(),
-            endNodeId: r.end.toString(),
-            properties: toPlain(r.properties),
-          });
+          edgesById.set(eid, relToJson(r));
         }
         _relationIdsOf(r).forEach(rid => relIdSet.add(rid));
       });
