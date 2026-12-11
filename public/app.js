@@ -17574,65 +17574,37 @@ async function rcPairSaveToDatabase() {
     // not the re-calculated one, so the in-memory edge stays consistent.
     var savedProps = Object.assign({ RelationID: origRelId }, result.properties);
 
-    if (_rcPair.existingEdge) {
-      // Editing an existing edge — use the direct reference we already hold.
-      // Do NOT search by RelationID here: if the direction changed the newly-
-      // calculated hash won't match the original edge, so the lookup would fail.
-      var cyEdge = _rcPair.existingEdge;
-      if (cyEdge && cyEdge.length) {
-        Object.keys(savedProps).forEach(function(k) { cyEdge.data(k, savedProps[k]); });
-        cyEdge.toggleClass('undirected', !!_rcPair.nondirectional);
-        // Keep relId and edgeURN cy-data attributes in sync with the newly
-        // calculated values so the tooltip reads them correctly.  relId may
-        // differ from origRelId when the user changed direction (which changes
-        // the hash).  We also migrate any cached refs to the new relId key so
-        // the tooltip doesn't have to re-fetch them from Postgres.
-        var newRelId   = _rcPair.currentRelId;
-        var newEdgeURN = (document.getElementById('rcp-edge-urn') || {}).textContent || '';
-        if (newEdgeURN === '—') newEdgeURN = '';
-        if (newRelId && newRelId !== origRelId) {
-          cyEdge.data('relId', newRelId);
-          cyEdge.data('RelationID', newRelId);
-          savedProps.RelationID = newRelId;
-          if (refsCache[origRelId] !== undefined) refsCache[newRelId] = refsCache[origRelId];
-        }
-        if (newEdgeURN) cyEdge.data('edgeURN', newEdgeURN);
+    // The saved relation replaces the old one on the canvas at once: the type, direction, Effect and RelationID can all have changed,
+    // so the old edge is removed and the saved one is drawn from what the database returned
+    var _oldEdge = _rcPair.existingEdge;
+    if (_oldEdge && _oldEdge.length) {
+      var _oldId = _oldEdge.id();
+      var _wasSelected = _oldEdge.selected();
+      _oldEdge.remove();
+      graphData.edges = graphData.edges.filter(function(e) { return String(e.id) !== String(_oldId); });
+      if (_rcPair.currentRelId && _rcPair.currentRelId !== origRelId) {
+        savedProps.RelationID = _rcPair.currentRelId;
+        if (refsCache[origRelId] !== undefined) refsCache[_rcPair.currentRelId] = refsCache[origRelId];
       }
-      // Keep graphData.edges in sync (match by cy edge id, not by RelationID).
-      // The lookup uses the CURRENT cy element id, which is still the old EdgeURN
-      // at this point — look it up before potentially changing it below.
-      var oldCyId = cyEdge.id();
-      var ge = graphData.edges.find(function(e) { return e.id === oldCyId; });
-      if (ge) {
-        Object.assign(ge.properties, savedProps);
-        // If EdgeURN changed (direction toggle), update id/elementId/URN in graphData
-        // so the saved JSON file and future lookups use the new nondirectional URN.
-        var newEdgeURN2 = cyEdge.data('edgeURN') || '';
-        if (newEdgeURN2 && newEdgeURN2 !== oldCyId) {
-          ge.id        = newEdgeURN2;
-          ge.elementId = newEdgeURN2;
-          if (ge.properties.URN != null) ge.properties.URN = newEdgeURN2;
-          // cy element id is immutable — but edgeURN data attr already updated above.
-          // Future saves will use ge.id (the graphData entry), which is now correct.
-        }
-      }
-      // Refresh tooltip if it's currently showing this edge
-      if (tooltipVisible && tooltipCurrentEdge && tooltipCurrentEdge.id() === cyEdge.id()) {
-        var _cachedRefs = refsCache[cyEdge.data('relId')] || null;
-        renderTooltip(cyEdge, _cachedRefs);
-      }
-    } else {
-      mergeGraphData({
-        nodes: [],
-        edges: [{
-          id: result.elementId, elementId: result.elementId,
-          type: relType,
-          startNodeId: result.sourceNodeInternalId,
-          endNodeId:   result.targetNodeInternalId,
-          properties:  savedProps
-        }]
-      });
+      if (_rcPair.nondirectional) savedProps.directed = false;
+      var _urn = (document.getElementById('rcp-edge-urn') || {}).textContent || '';
+      if (_urn && _urn !== '\u2014') savedProps.URN = _urn;
     }
+    mergeGraphData({
+      nodes: [],
+      edges: [{
+        id: result.elementId, elementId: result.elementId,
+        type: relType,
+        startNodeId: result.sourceNodeInternalId,
+        endNodeId:   result.targetNodeInternalId,
+        properties:  savedProps
+      }]
+    });
+    if (_oldEdge && _wasSelected) {
+      var _newEdge = cy.getElementById(String(result.elementId));
+      if (_newEdge.length) _newEdge.select();
+    }
+    if (typeof currentStyle !== 'undefined' && currentStyle !== 'default') applyStyle(currentStyle);
     updateStats();
     closePairRelationDialog();
     showAlignHint('Relation saved to database.');
