@@ -107,6 +107,7 @@
           <div class="menu-submenu">
             <div class="menu-item" onclick="exportTableModeAs('relation','csv');closeMenus()">to CSV</div>
             <div class="menu-item" onclick="exportTableModeAs('relation','excel');closeMenus()">to Excel</div>
+            <div class="menu-item" onclick="exportRelationsAsRnef();closeMenus()" title="Relations of the graph with their nodes and references, in RNEF format">to RNEF</div>
           </div>
         </div>
         <div class="menu-item has-sub">Export References
@@ -2441,8 +2442,11 @@
     </div>
     <div style="display:flex;align-items:center;justify-content:space-between;padding:14px 22px 18px;border-top:1px solid #1a2040;gap:12px;flex-wrap:wrap">
       <div style="display:flex;flex-direction:column;gap:3px;flex:1;min-width:120px;overflow:hidden">
+        <div id="rcp-old-rel-row" style="display:none;font-size:11px;color:#4a5070;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="The RelationID stored in the database; it is replaced by the new one when you save">
+          Old RelationID: <code id="rcp-old-rel-id" style="color:#c8a96a;font-size:10px">—</code>
+        </div>
         <div style="font-size:11px;color:#4a5070;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">
-          RelationID: <code id="rcp-rel-id" style="color:#4f8ef7;font-size:10px">—</code>
+          <span id="rcp-rel-label">RelationID:</span> <code id="rcp-rel-id" style="color:#4f8ef7;font-size:10px">—</code>
         </div>
         <div style="font-size:11px;color:#4a5070;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="">
           URN: <code id="rcp-edge-urn" style="color:#7a9ccf;font-size:10px">—</code>
