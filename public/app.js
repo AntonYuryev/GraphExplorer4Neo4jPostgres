@@ -3902,7 +3902,7 @@ function _rkCellMenu(ev, viewIdx, colIdx) {
   var m = document.createElement('div');
   m.id = 'rk-cell-menu';
   m.style.cssText = 'position:fixed;z-index:100000;background:#1a1f33;border:1px solid #3a4160;border-radius:6px;padding:4px 0;box-shadow:0 4px 16px rgba(0,0,0,.5);font-size:12px;color:#c8cde4;min-width:150px';
-  (isName ? [['View snippets', _rkViewSnippets]] : [['Show as graph', _rkShowAsGraph]]).forEach(function(it) {
+  (isName ? [['View snippets', _rkViewSnippets]] : [['Show evidence as graph', _rkShowAsGraph]]).forEach(function(it) {
     var b = document.createElement('div');
     b.textContent = it[0];
     b.style.cssText = 'padding:6px 14px;cursor:pointer';
@@ -4013,6 +4013,7 @@ async function _rkShowAsGraph(cell) {
     createNewTab((cell.name + ' \u00d7 ' + short).slice(0, 60));
     mergeGraphData({ nodes: data.nodes, edges: data.edges });
     updateStats();
+    applyStyle('effect');   // View -> Style -> By Effect
     applyLayout('concentric');
     // Database -> Load similar relations, in the background: adds the database relations with their references;
     // the layout is repeated afterwards because the new relations change the node degrees
@@ -4020,10 +4021,17 @@ async function _rkShowAsGraph(cell) {
     // otherwise it would rearrange the graph of whatever tab is open (and wipe a manual layout)
     var graphTab = tabs[activeTabIdx];
     Promise.resolve(loadSimilarRelations({ silent: true }))
-      .then(function() { if (tabs[activeTabIdx] === graphTab) applyLayout('concentric'); })
+      .then(function() {
+        if (tabs[activeTabIdx] !== graphTab) return;
+        // GeneticVariants and partners that no column concept connects to are of no use: View -> Remove unconnected nodes
+        // (after the similar relations are loaded: they can connect nodes that were alone before)
+        removeUnconnectedNodes(true);
+        applyStyle('effect');
+        applyLayout('concentric');
+      })
       .catch(function() {});
   } catch (e) {
-    msg.textContent = 'Show as graph failed: ' + e.message;
+    msg.textContent = 'Show evidence as graph failed: ' + e.message;
   }
 }
 
@@ -23267,10 +23275,10 @@ async function deleteSelectedFromDatabase() {
 }
 
 // View -> Remove unconnected nodes: nodes without any relation in the current graph
-function removeUnconnectedNodes() {
+function removeUnconnectedNodes(silent) {
   if (!cy) return;
   var lone = cy.nodes().filter(function(n) { return n.connectedEdges().length === 0 && !n.isParent(); });
-  if (lone.length === 0) { showAlignHint('There are no unconnected nodes.'); return; }
+  if (lone.length === 0) { if (!silent) showAlignHint('There are no unconnected nodes.'); return; }
   pushUndo();
   var ids = new Set(lone.map(function(n) { return n.id(); }));
   var cnt = lone.length;
@@ -23278,7 +23286,7 @@ function removeUnconnectedNodes() {
   graphData.nodes = graphData.nodes.filter(function(n) { return !ids.has(n.id); });
   updateStats();
   markActiveTabDirty();
-  showAlignHint('Removed ' + cnt + ' unconnected node' + (cnt === 1 ? '' : 's') + '.');
+  if (!silent) showAlignHint('Removed ' + cnt + ' unconnected node' + (cnt === 1 ? '' : 's') + '.');
 }
 
 function deleteSelection() {
