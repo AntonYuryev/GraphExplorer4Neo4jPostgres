@@ -297,10 +297,11 @@ def main() -> int:
         return 2
     with open(sys.argv[1], 'r', encoding='utf-8') as f:
         job = json.load(f)
-    try:
-        os.remove(sys.argv[1])          # credentials: don't leave the file behind
-    except OSError:
-        pass
+    if os.environ.get('RANKING_KEEP_JOB') != '1':   # =1 only for debugging under VS Code: the saved job file is reused
+        try:
+            os.remove(sys.argv[1])          # credentials: don't leave the file behind
+        except OSError:
+            pass
 
     api_config = job['APIconfig']
     cfg = job.get('targets_config') or {}
