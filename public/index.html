@@ -618,6 +618,7 @@
         <span id="rk-rowcount" style="font-size:12px;color:#7a8099;margin-right:auto"></span>
         <span id="rk-pager" style="display:none;align-items:center;gap:4px;font-size:12px;color:#c0c4d4"></span>
         <span id="rk-export-msg" style="font-size:12px;color:#e05560"></span>
+        <button class="btn-ghost" onclick="rankingOntologyAnalysis()" title="Send all indications of this tab to Ontology analysis">Ontology analysis</button>
         <button class="btn-ghost" onclick="hideRankingResults()" title="Hide the results and return to the graph; the 'Ranking results' button brings them back">Hide</button>
         <button class="btn-ghost" onclick="closeRankingResults()">Close</button>
         <button class="btn-primary" id="rk-export-btn" onclick="exportRankingExcel()">Export to Excel</button>
@@ -2016,6 +2017,7 @@
             <input type="checkbox" id="ontology-hide-empty" checked onchange="toggleOntologyHideEmpty()" style="accent-color:#4f8ef7">
             Hide empty branches
           </label>
+          <button onclick="hideOntologyAnalysis()" title="Hide: the 'Ontology analysis' button brings the same results back" style="background:none;border:none;color:#7a8099;font-size:18px;cursor:pointer;padding:0 2px;line-height:1;margin-left:4px">&#8211;</button>
           <button onclick="closeOntologyAnalysis()" style="background:none;border:none;color:#7a8099;font-size:20px;cursor:pointer;padding:0 2px;line-height:1;margin-left:4px">×</button>
         </div>
       </div>
