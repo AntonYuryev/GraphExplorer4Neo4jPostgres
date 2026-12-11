@@ -17590,19 +17590,21 @@ async function rcPairSaveToDatabase() {
       var _urn = (document.getElementById('rcp-edge-urn') || {}).textContent || '';
       if (_urn && _urn !== '\u2014') savedProps.URN = _urn;
     }
-    mergeGraphData({
-      nodes: [],
-      edges: [{
-        id: result.elementId, elementId: result.elementId,
-        type: relType,
-        startNodeId: result.sourceNodeInternalId,
-        endNodeId:   result.targetNodeInternalId,
-        properties:  savedProps
-      }]
-    });
-    if (_oldEdge && _wasSelected) {
-      var _newEdge = cy.getElementById(String(result.elementId));
-      if (_newEdge.length) _newEdge.select();
+    // Drawn directly between the two nodes that are on the canvas (the dialog holds their cy ids). mergeGraphData() resolves the ends
+    // by the database's internal ids, which differ from the canvas ids for many nodes: the edge was then dropped silently
+    var _srcCy = _rcPair.flipped ? _rcPair.nodeB.cyId : _rcPair.nodeA.cyId;
+    var _tgtCy = _rcPair.flipped ? _rcPair.nodeA.cyId : _rcPair.nodeB.cyId;
+    var _newId = String(result.elementId || ('e' + Date.now()));
+    if (cy.getElementById(_newId).length) _newId += '_' + Date.now();
+    var _newE = { id: _newId, elementId: _newId, type: relType,
+                  startNodeId: _srcCy, endNodeId: _tgtCy, properties: savedProps };
+    if (cy.getElementById(_srcCy).length && cy.getElementById(_tgtCy).length) {
+      graphData.edges.push(_newE);
+      cy.add({ group: 'edges',
+               classes: _isUndirected(relType, savedProps) ? 'undirected' : '',
+               data: _buildCyEdgeData(_newE, _srcCy, _tgtCy) });
+      if (_wasSelected) cy.getElementById(_newId).select();
+      markActiveTabDirty();
     }
     if (typeof currentStyle !== 'undefined' && currentStyle !== 'default') applyStyle(currentStyle);
     updateStats();
