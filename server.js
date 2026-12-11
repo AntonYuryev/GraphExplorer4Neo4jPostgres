@@ -6232,6 +6232,42 @@ app.get('/api/ranking/indications/result', dbLimiter, authMiddleware, async (req
   } catch (e) { res.status(500).json({ error: 'Could not read the ranking result: ' + e.message }); }
 });
 
+// All indications of a result sheet: [{ name, urn }] (every row, not just the page on screen) -- for Ontology analysis
+app.get('/api/ranking/indications/urns', dbLimiter, authMiddleware, async (req, res) => {
+  const r = _rankingResultFile(req, 'result.json');
+  if (!r) return res.status(404).json({ error: 'There is no ranking result. Run the ranking first.' });
+  try {
+    const sname = path.basename(String(req.query.sheet || ''));
+    let columns = null, rows = null;
+    const sfile = path.join(r.job.outDir, 'sheets', sname + '.json');
+    const pagesDir = path.join(r.job.outDir, 'sheets', sname + '.pages');
+    if (fs.existsSync(pagesDir) || !fs.existsSync(sfile)) {
+      const whole = JSON.parse(fs.readFileSync(r.p, 'utf8'));
+      const n = whole && whole.sheets && whole.sheets[sname] ? (typeof whole.sheets[sname].rows === 'number' ? whole.sheets[sname].rows : (whole.sheets[sname].rows || []).length) : 0;
+      if (fs.existsSync(pagesDir) || n > RANKING_PAGE_THRESHOLD) {
+        const pdir = await _ensurePages(r.job, sname);
+        if (!pdir) return res.status(500).json({ error: 'Could not prepare the pages of this sheet.' });
+        const idx = _readPagesIndex(pdir);
+        columns = idx.columns; rows = _readRows(pdir, 0, idx.total);
+      } else if (whole && whole.sheets && whole.sheets[sname] && Array.isArray(whole.sheets[sname].rows)) {
+        columns = whole.sheets[sname].columns; rows = whole.sheets[sname].rows;
+      }
+    } else {
+      const sh = JSON.parse(fs.readFileSync(sfile, 'utf8'));
+      columns = sh.columns; rows = sh.rows;
+    }
+    if (!columns || !rows) return res.status(404).json({ error: 'No such sheet.' });
+    const u = columns.indexOf('URN'), nm = columns.indexOf('Name');
+    if (u < 0) return res.status(404).json({ error: 'This sheet has no URN column.' });
+    const out = [];
+    for (const row of rows) {
+      const urn = row[u];
+      if (urn && String(urn).trim() !== 'WEIGHTS:') out.push({ name: nm >= 0 ? String(row[nm] == null ? '' : row[nm]) : '', urn: String(urn) });
+    }
+    res.json({ indications: out });
+  } catch (e) { res.status(500).json({ error: 'Could not read the ranking result: ' + e.message }); }
+});
+
 // Rows of a paged snippets sheet that belong to one cell: { sheet, keys: [relation keys] | null, indication } -> { id, total, pages }
 // (key = the two entity names sorted, relation type and lower-case effect, joined by \u0001, as built by the viewer;
 //  keys null = every row of the indication)
