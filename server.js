@@ -5896,10 +5896,18 @@ function _cleanRankingConfig(raw) {
 function _rankingEnv() { return Object.assign({}, process.env, { PYTHONUNBUFFERED: '1', PYTHONIOENCODING: 'utf-8' }); }
 
 // Writes the private job file (credentials) and returns { jobFile, cleanup }.
+// Debugging ranking_runner.py (opt-in, environment variables of the server):
+//   RANKING_DUMP_JOB=<file>      the job of every ranking run (WITH the database credentials) is also written to <file>;
+//                                then start ranking_runner.py from VS Code ("Ranking runner (saved job)") with that file
+//   RANKING_DEBUGPY_PORT=<port>  the ranking run waits for a debugger ("Ranking runner (attach)") before it starts
 function _rankingJobFile(payload) {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rankjob-'));
   const jobFile = path.join(tmpDir, 'job.json');
   fs.writeFileSync(jobFile, JSON.stringify(payload), { mode: 0o600 });
+  if (process.env.RANKING_DUMP_JOB && payload.mode === 'run') {
+    try { fs.writeFileSync(process.env.RANKING_DUMP_JOB, JSON.stringify(payload, null, 2), { mode: 0o600 }); console.log('[ranking] debug job written to ' + process.env.RANKING_DUMP_JOB); }
+    catch (e) { console.warn('[ranking] cannot write RANKING_DUMP_JOB:', e.message); }
+  }
   return { jobFile, cleanup: () => { try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (e) {} } };
 }
 
@@ -5957,7 +5965,10 @@ app.post('/api/ranking/indications/start', dbLimiter, authMiddleware, (req, res)
   console.log(`[ranking] ${username}: start Indications for targets, config ${JSON.stringify(cfg)}`);   // no credentials in cfg
   res.json({ started: true });
 
-  const child = spawn(PYTHON_CMD, ['-u', RANKING_RUNNER, jobFile], { cwd: __dirname, env: _rankingEnv() });
+  const dbgPort = parseInt(process.env.RANKING_DEBUGPY_PORT || '0', 10);
+  const runArgs = dbgPort > 0 ? ['-u', '-m', 'debugpy', '--listen', '127.0.0.1:' + dbgPort, '--wait-for-client', RANKING_RUNNER, jobFile] : ['-u', RANKING_RUNNER, jobFile];
+  if (dbgPort > 0) console.log(`[ranking] waiting for a debugger on 127.0.0.1:${dbgPort} (VS Code: "Ranking runner (attach)")`);
+  const child = spawn(PYTHON_CMD, runArgs, { cwd: __dirname, env: _rankingEnv() });
   job.child = child;
   const push = (line) => {
     const text = _stripAnsi(line);
