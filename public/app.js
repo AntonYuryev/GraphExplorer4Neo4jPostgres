@@ -4035,6 +4035,28 @@ async function _rkShowAsGraph(cell) {
   }
 }
 
+// Ontology -> Ontology analysis for all indications of the current tab (every row, not only the page on screen)
+async function rankingOntologyAnalysis() {
+  var msg = document.getElementById('rk-export-msg');
+  msg.textContent = '';
+  try {
+    var r = await api('/api/ranking/indications/urns?sheet=' + encodeURIComponent(_rk.active), null, 'GET');
+    var list = r.indications || [];
+    if (!list.length) { msg.textContent = 'There are no indications in this tab.'; return; }
+    // the analysis reads the URNs of {nodes, edges} (the Sankey way); it has no graph here
+    _ontologySourceData = {
+      nodes: list.map(function(x, i) { return { id: 'rk' + i, labels: ['Disease'], properties: { Name: x.name, URN: x.urn } }; }),
+      edges: []
+    };
+    _ontologyScopeIds = null;
+    _openOntologyAnalysisDialog();
+    var badge = document.getElementById('ontology-scope-badge');
+    if (badge) badge.textContent = '\u2014 ' + list.length + ' indication' + (list.length !== 1 ? 's' : '') + ' (' + _rk.active + ')';
+  } catch (e) {
+    msg.textContent = 'Ontology analysis failed: ' + e.message;
+  }
+}
+
 // Hide the viewer without closing it: the "Ranking results" button in the graph view brings it back
 function hideRankingResults() {
   document.getElementById('rk-results-modal').style.display = 'none';
@@ -15183,6 +15205,7 @@ function _makeDialogDraggable(handleEl, dialogEl) {
 function _openOntologyAnalysisDialog() {
   var modal = document.getElementById('ontology-analysis-modal');
   if (!modal) return;
+  var _ob0 = document.getElementById('onto-back-btn'); if (_ob0) _ob0.remove();
 
   _makeDialogDraggable(document.getElementById('ontology-analysis-draghandle'),
                         document.getElementById('ontology-analysis-box'));
@@ -15227,7 +15250,27 @@ function _openOntologyAnalysisDialog() {
   document.addEventListener('click', _hideOntologyCtxMenu, true);
 }
 
+// Hide without closing: the tree (expanded branches, counts) stays in memory and the floating button below shows it again
+function hideOntologyAnalysis() {
+  var modal = document.getElementById('ontology-analysis-modal');
+  if (modal) modal.style.display = 'none';
+  _hideOntologyCtxMenu();
+  if (document.getElementById('onto-back-btn')) return;
+  var b = document.createElement('button');
+  b.id = 'onto-back-btn';
+  b.className = 'btn-primary';
+  b.textContent = '\u21a9 Ontology analysis';
+  b.style.cssText = 'position:fixed;left:16px;bottom:56px;z-index:9000;padding:6px 14px;font-size:12px';
+  b.onclick = function() {
+    if (modal) modal.style.display = 'flex';
+    document.addEventListener('click', _hideOntologyCtxMenu, true);
+    b.remove();
+  };
+  document.body.appendChild(b);
+}
+
 function closeOntologyAnalysis() {
+  var _ob = document.getElementById('onto-back-btn'); if (_ob) _ob.remove();
   var modal = document.getElementById('ontology-analysis-modal');
   if (modal) modal.style.display = 'none';
   _hideOntologyCtxMenu();
