@@ -11734,6 +11734,120 @@ function getActiveTableRows() {
 // tableViewMode is restored afterward, and if Table view happens to be
 // visible showing a DIFFERENT mode, its header/rows are re-rendered so nothing
 // looks different to the user once the export finishes.
+// ─── File -> Export Relations -> to RNEF ──────────────────────────────────────
+// Writes the relations of the graph (with their end nodes and the references from Postgres) as an RNEF file:
+//   <batch><resnet><nodes><node local_id urn><attr .../></node></nodes>
+//                  <controls><control local_id urn><attr ControlType/><attr Effect/><link type="in|out|in-out" ref/><attr ... index/></control></controls></resnet></batch>
+// "in" = regulator, "out" = target, non-directional relations use two "in-out" links (the same shape rnef_to_json.py reads).
+var _RNEF_REF_ATTR = {
+  authors: 'Authors', biomarkertype: 'BiomarkerType', celllinename: 'CellLineName', cellobject: 'CellObject', celltype: 'CellType',
+  changetype: 'ChangeType', collaborator: 'Collaborator', company: 'Company', condition: 'Condition', doi: 'DOI', embase: 'EMBASE',
+  essn: 'ESSN', experimental_system: 'Experimental System', intervention: 'Intervention', issn: 'ISSN', journal: 'Journal',
+  medlineta: 'MedlineTA', mode_of_action: 'Mode of Action', mref: 'mref', msrc: 'Sentence', nct_id: 'NCT ID', organ: 'Organ',
+  organism: 'Organism', percent: 'Percent', phase: 'Phase', phenotype: 'Phenotype', pii: 'PII', pmid: 'PMID', pubversion: 'PubVersion',
+  pubyear: 'PubYear', pui: 'PUI', px: 'pX', quantitativetype: 'QuantitativeType', source: 'Source', start: 'Start', studytype: 'StudyType',
+  textmods: 'TextMods', textref: 'TextRef', tissue: 'Tissue', title: 'Title', trialstatus: 'TrialStatus', url: 'URL'
+};
+var _RNEF_EDGE_SKIP = { RelationID:1, RelationIDs:1, RelationNumberOfReferences:1, RelationNumberOfSentences:1, URN:1, EdgeURN:1, edgeURN:1,
+  ControlType:1, Effect:1, directed:1, NumRefs:1, references:1, color:1, thickness:1, label:1, elementId:1, id:1, FilteredNumberOfReferences:1 };
+var _RNEF_NODE_SKIP = { URN:1, NodeID:1, NodeType:1, elementId:1, id:1, color:1, shape:1, size:1, x:1, y:1, isClone:1, cloneOf:1 };
+
+function _rnefXml(v) {
+  return String(v == null ? '' : v).replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F￾￿]/g, '')
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+function _rnefAttr(name, value, index) {
+  if (value == null || value === '') return '';
+  return '\n        <attr name="' + _rnefXml(name) + '" value="' + _rnefXml(value) + '"' + (index ? ' index="' + index + '"' : '') + '/>';   // indentation = 2
+}
+function _rnefAttrs(name, value, index) {                // a list value becomes one attr per element
+  if (Array.isArray(value)) return value.map(function(x) { return _rnefAttr(name, x, index); }).join('');
+  if (value !== null && typeof value === 'object') return '';
+  return _rnefAttr(name, value, index);
+}
+
+async function exportRelationsAsRnef() {
+  if (!graphData || !graphData.edges.length) { alert('There are no relations in the graph to export.'); return; }
+  setProgressMsg('⏳ Exporting relations to RNEF…');
+  try {
+    var nodeById = {};
+    graphData.nodes.forEach(function(n) { nodeById[String(n.id)] = n; });
+    var edges = graphData.edges.filter(function(e) {
+      var a = nodeById[String(e.startNodeId)], b = nodeById[String(e.endNodeId)];
+      return a && b && (a.labels || [])[0] !== 'HyperEdge' && (b.labels || [])[0] !== 'HyperEdge';
+    });
+    var skipped = graphData.edges.length - edges.length;
+
+    // references of every relation (Postgres), honoring the active Source filter
+    var relIds = [];
+    edges.forEach(function(e) {
+      var ids = Array.isArray(e.properties.RelationIDs) ? e.properties.RelationIDs.map(String) : _relIds(e.properties.RelationID);
+      ids.forEach(function(id) { if (id != null && id !== '') relIds.push(String(id)); });
+    });
+    relIds = Array.from(new Set(relIds));
+    var refsGrouped = {};
+    for (var i = 0; i < relIds.length; i += 2000) {
+      var part = await api('/api/references/batch', { relationIds: relIds.slice(i, i + 2000), sources: _activeSourceFilter || undefined });
+      Object.keys(part || {}).forEach(function(k) { refsGrouped[k] = part[k]; });
+    }
+
+    // nodes: only those used by the exported relations
+    var usedNodes = {}, nodeLocal = {}, order = [];
+    edges.forEach(function(e) { [String(e.startNodeId), String(e.endNodeId)].forEach(function(id) { if (!usedNodes[id]) { usedNodes[id] = true; order.push(id); } }); });
+    var nodesXml = order.map(function(id, k) {
+      var n = nodeById[id], p = n.properties || {};
+      var urn = String(p.URN || id);
+      nodeLocal[id] = urn;
+      var x = '      <node local_id="' + _rnefXml(urn) + '" urn="' + _rnefXml(urn) + '">' +
+              _rnefAttr('NodeType', (n.labels && n.labels[0]) || p.NodeType || '') + _rnefAttr('Name', p.Name || '');
+      Object.keys(p).forEach(function(key) {
+        if (key === 'Name' || _RNEF_NODE_SKIP[key]) return;
+        x += _rnefAttrs(key, p[key]);
+      });
+      return x + '\n      </node>';
+    }).join('\n');
+
+    var seenCtrl = {};
+    var controlsXml = edges.map(function(e, k) {
+      var p = e.properties || {};
+      var type = e.type || p.ControlType || 'Regulation';
+      var urn = String(p.URN || p.EdgeURN || ('urn:agi-' + type + ':' + k));
+      if (seenCtrl[urn]) urn = urn + '#' + k;
+      seenCtrl[urn] = true;
+      var nondir = _isUndirected(type, p);
+      var s = nodeLocal[String(e.startNodeId)], t = nodeLocal[String(e.endNodeId)];
+      var x = '      <control local_id="' + _rnefXml(urn) + '" urn="' + _rnefXml(urn) + '">' + _rnefAttr('ControlType', type);
+      var eff = Array.isArray(p.Effect) ? p.Effect[0] : p.Effect;
+      x += _rnefAttr('Effect', eff ? String(eff).toLowerCase() : '');
+      var lk = function(kind, ref) { return '\n        <link type="' + kind + '" ref="' + _rnefXml(ref) + '"/>'; };
+      x += nondir ? lk('in-out', s) + lk('in-out', t) : lk('in', s) + lk('out', t);
+      Object.keys(p).forEach(function(key) { if (!_RNEF_EDGE_SKIP[key]) x += _rnefAttrs(key, p[key]); });
+      var ids = Array.isArray(p.RelationIDs) ? p.RelationIDs.map(String) : _relIds(p.RelationID);
+      var refs = [], seenRef = {};
+      ids.forEach(function(id) { (refsGrouped[String(id)] || []).forEach(function(r) { var key = r.unique_id != null ? String(r.unique_id) : JSON.stringify(r); if (!seenRef[key]) { seenRef[key] = true; refs.push(r); } }); });
+      refs.forEach(function(r, ri) {
+        var idx = refs.length > 1 ? ri + 1 : 0;           // a single reference carries no index (as in Pathway Studio files)
+        Object.keys(_RNEF_REF_ATTR).forEach(function(col) { x += _rnefAttr(_RNEF_REF_ATTR[col], r[col], idx); });
+      });
+      return x + '\n      </control>';
+    }).join('\n');
+
+    var name = (currentSubgraphName || 'Relations').replace(/\.[A-Za-z]+$/, '');
+    var xml = '<?xml version="1.0" encoding="UTF-8"?>\n<batch>\n  <resnet name="' + _rnefXml(name) + '" type="pathway">\n    <nodes>\n' + nodesXml + '\n    </nodes>\n    <controls>\n' + controlsXml + '\n    </controls>\n  </resnet>\n</batch>\n';
+    var blob = new Blob([xml], { type: 'application/xml' });
+    var a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = (name.replace(/[\\/:*?"<>|]/g, '_') || 'relations') + '.rnef';
+    a.click();
+    setTimeout(function() { URL.revokeObjectURL(a.href); }, 5000);
+    showAlignHint('Exported ' + edges.length + ' relation(s) with ' + order.length + ' node(s) to RNEF' + (skipped ? ' (' + skipped + ' hyperedge relation(s) skipped)' : '') + '.');
+  } catch (err) {
+    alert('Export to RNEF failed: ' + (err.message || err));
+  } finally {
+    setProgressMsg(null);
+  }
+}
+
 async function exportTableModeAs(mode, format) {
   var wasTableView = document.getElementById('table-view').style.display !== 'none';
   var origMode = tableViewMode;
@@ -16708,6 +16822,8 @@ function openPairRelationDialog() {
 
   document.getElementById('rcp-reltype').value = '';
   document.getElementById('rcp-rel-id').textContent = '—';
+  _rcPair._storedRelIds = [];
+  rcPairShowRelIds();
   document.getElementById('rcp-edge-urn').textContent = '—';
 
   rcPairRenderVisual();
@@ -16812,11 +16928,14 @@ function openPairRelationDialogForEdge(cyEdge, targetRefUniqueId) {
                    : (cyEdge.data('relId') ? String(cyEdge.data('relId')) : null);
   _rcPair.currentRelId = _storedRelId;
   _rcPair._allowCalc = false;
+  _rcPair._userEdited = false;
   // A relation merged by Database -> Curate carries several RelationIDs: show them all
   // (the references of every one of them are fetched in rcPairLoadRefs)
   var _allStored = (Array.isArray(_storedIds) ? _storedIds.map(String) : []);
   if (_storedRelId && _allStored.indexOf(_storedRelId) < 0) _allStored.unshift(_storedRelId);
   document.getElementById('rcp-rel-id').textContent = _allStored.length ? _allStored.join(', ') : '—';
+  _rcPair._storedRelIds = _allStored.slice();
+  rcPairShowRelIds();
   document.getElementById('rcp-edge-urn').textContent = '—';
   document.getElementById('rcp-title').textContent = 'Create/Edit Binary Relation';
 
@@ -16887,6 +17006,18 @@ function rcPairPopulatePropKeyDropdown() {
 }
 
 // ── Relation type change ───────────────────────────────────────────────────────
+// Editing an existing relation: show the stored RelationID as "Old" next to the recalculated "New" one as soon as they differ
+function rcPairShowRelIds() {
+  var oldRow = document.getElementById('rcp-old-rel-row'), lbl = document.getElementById('rcp-rel-label');
+  if (!oldRow || !lbl) return;
+  var stored = _rcPair.existingEdge ? (_rcPair._storedRelIds || []) : [];
+  var cur = _rcPair.currentRelId != null ? String(_rcPair.currentRelId) : '';
+  var differs = stored.length && cur && stored.indexOf(cur) < 0;
+  oldRow.style.display = differs ? '' : 'none';
+  lbl.textContent = differs ? 'New RelationID:' : 'RelationID:';
+  if (differs) document.getElementById('rcp-old-rel-id').textContent = stored.join(', ');
+}
+
 function rcPairOnRelTypeChange() {
   var relType = document.getElementById('rcp-reltype').value;
   _rcPair.relType  = relType;
@@ -16894,6 +17025,7 @@ function rcPairOnRelTypeChange() {
   if (_rcPair.isNonDir) _rcPair.flipped = false;
   rcPairRenderVisual();
   rcPairCalcEdgeURN();  // instant
+  _rcPair._userEdited = true;
   rcPairCalcRelId();    // async, no debounce for discrete type selection
 }
 
@@ -16958,6 +17090,7 @@ function rcPairDirectionChanged(val) {
   else                    { _rcPair.flipped = false; _rcPair.nondirectional = true;  }
   rcPairRenderVisual();
   rcPairCalcEdgeURN();   // instant client-side update
+  _rcPair._userEdited = true;
   rcPairCalcRelId();     // async, fires immediately (no debounce for discrete actions)
 }
 
@@ -16971,12 +17104,14 @@ function rcPairAddProperty() {
   _rcPair.props.push({ id: ++_rcPair._pid, key: key, value: val });
   valEl.value = ''; keyEl.value = '';
   rcPairRenderProps();
+  _rcPair._userEdited = true;
   rcPairCalcRelId();  // Effect/Mechanism affect RelationID — fire immediately
 }
 
 function rcPairDeleteProperty(pid) {
   _rcPair.props = _rcPair.props.filter(function(p) { return p.id !== pid; });
   rcPairRenderProps();
+  _rcPair._userEdited = true;
   rcPairCalcRelId();  // immediate recalc after property removal
 }
 
@@ -17032,7 +17167,8 @@ async function rcPairCalcRelId() {
   // from the edge/tooltip, i.e. from the database when the dialog opened) and
   // stays fixed while the user edits. It is recomputed only when they press
   // "Save to Database" — rcPairSaveToDatabase() sets _allowCalc for that.
-  if (_rcPair.existingEdge && !_rcPair._allowCalc) { rcPairCalcEdgeURN(); return; }
+  // (once the user changed type / direction / properties the new RelationID is shown at once; the stored one is kept in the edge data)
+  if (_rcPair.existingEdge && !_rcPair._allowCalc && !_rcPair._userEdited) { rcPairCalcEdgeURN(); return; }
   var relType = document.getElementById('rcp-reltype').value;
   var src = _rcPair.flipped ? _rcPair.nodeB : _rcPair.nodeA;
   var tgt = _rcPair.flipped ? _rcPair.nodeA : _rcPair.nodeB;
@@ -17064,6 +17200,7 @@ async function rcPairCalcRelId() {
     });
     _rcPair.currentRelId = r.relationId != null ? String(r.relationId) : null;
     document.getElementById('rcp-rel-id').textContent = _rcPair.currentRelId != null ? _rcPair.currentRelId : '—';
+    rcPairShowRelIds();
     // Right-clicked a specific row in the References table — auto-open the
     // References panel now that we have a RelationID to fetch refs for, so
     // the user lands directly on that reference instead of needing an extra
