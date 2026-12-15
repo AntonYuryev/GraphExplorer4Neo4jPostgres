@@ -10,6 +10,12 @@ Port: 3001 (override with AGENT_PORT env var)
 
 import os
 import re
+import sys
+
+# print() of text with arrows, Greek letters etc. must not crash on a Windows console code page (cp1252)
+for _stream in (sys.stdout, sys.stderr):
+    try: _stream.reconfigure(encoding='utf-8', errors='replace')
+    except Exception: pass
 from urllib.parse import urlparse as _urlparse
 import json
 import uuid
@@ -19,6 +25,7 @@ import logging
 import time
 import threading
 from concurrent.futures import ThreadPoolExecutor
+import ncbi_articles   # NCBI PubMed/PMC: the backup of Europe PMC
 from datetime import datetime
 from typing import Optional, List, Dict, Any
 from pathlib import Path
@@ -1680,10 +1687,387 @@ def ping_llm(req: PingRequest = None):
             _detail = f"HTTP {_code}: {_hint}"
         return {"ok": False, "error": _detail, "elapsed_s": round(time.time() - t0, 2), "model": model}
 
+# ─────────────────────────────────────────────────────────────────────────────
+#  Articles named in the chat (DOI / PMID / PMCID) -> text for the LLM, from Europe PMC (free, open access full text)
+# ─────────────────────────────────────────────────────────────────────────────
+_ART_DOI_RE  = re.compile(r'\b(10\.\d{4,9}/[^\s"<>\]\)]+)', re.I)
+_ART_PMID_RE = re.compile(r'(?:\bPMID\b\s*[:#]?\s*|pubmed\.ncbi\.nlm\.nih\.gov/)(\d{5,9})', re.I)
+_ART_PMC_RE  = re.compile(r'\b(PMC\d{4,9})\b', re.I)
+_ART_MAX_ARTICLES = 5
+_ART_MAX_CHARS    = 60000   # per article: enough for a full paper without swamping the model
+
+
+def _article_ids(text: str) -> List[tuple]:
+    """[(kind, id)] in order of appearance, no duplicates; kind is doi|pmid|pmcid"""
+    found = []
+    for m in _ART_DOI_RE.finditer(text or ""):
+        found.append((m.start(), "doi", m.group(1).rstrip(".,;:")))
+    for m in _ART_PMID_RE.finditer(text or ""):
+        found.append((m.start(), "pmid", m.group(1)))
+    for m in _ART_PMC_RE.finditer(text or ""):
+        found.append((m.start(), "pmcid", m.group(1).upper()))
+    out, seen = [], set()
+    for _, k, v in sorted(found):
+        if (k, v.lower()) not in seen:
+            seen.add((k, v.lower()))
+            out.append((k, v))
+    return out[:_ART_MAX_ARTICLES]
+
+
+_EPMC_DOWN_UNTIL = [0.0]   # after a failure Europe PMC is skipped for 2 minutes: the requests go straight to the NCBI backup
+
+
+def _epmc_get(url: str, timeout: int = 25) -> bytes:
+    import urllib.request, urllib.error
+    if time.time() < _EPMC_DOWN_UNTIL[0]:
+        raise ConnectionError("Europe PMC is skipped (it failed a moment ago)")
+    req = urllib.request.Request(url, headers={"User-Agent": "GraphExplorer"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.read()
+    except urllib.error.HTTPError as exc:
+        if exc.code >= 500 or exc.code == 429:
+            _EPMC_DOWN_UNTIL[0] = time.time() + 120
+        raise
+    except Exception:
+        _EPMC_DOWN_UNTIL[0] = time.time() + 120
+        raise
+
+
+def _jats_to_text(xml_bytes: bytes) -> str:
+    """text of a JATS full-text article: section titles and paragraphs of the body"""
+    try:
+        from defusedxml import ElementTree as ET
+    except ImportError:
+        import xml.etree.ElementTree as ET
+    root = ET.fromstring(xml_bytes)
+    parts = []
+    def walk(el, depth=0):
+        tag = el.tag.split("}")[-1]
+        if tag in ("title", "label") and depth:
+            t = "".join(el.itertext()).strip()
+            if t:
+                parts.append("\n## " + t)
+            return
+        if tag == "p":
+            t = " ".join("".join(el.itertext()).split())
+            if t:
+                parts.append(t)
+            return
+        if tag in ("table-wrap", "fig", "ref-list", "back", "supplementary-material"):
+            if tag == "table-wrap" or tag == "fig":
+                cap = el.find(".//caption")
+                if cap is not None:
+                    t = " ".join("".join(cap.itertext()).split())
+                    if t:
+                        parts.append("[" + tag + "] " + t)
+            return
+        for ch in el:
+            walk(ch, depth + 1)
+    body = root.find(".//body")
+    if body is not None:
+        walk(body, 1)
+    return "\n".join(parts)
+
+
+def fetch_article(kind: str, ident: str) -> Dict[str, Any]:
+    """{ok, title, journal, year, ids, full_text(bool), text} or {ok:False, error}"""
+    import urllib.parse
+    q = {"doi": f'DOI:"{ident}"', "pmid": f"EXT_ID:{ident} AND SRC:MED", "pmcid": f"PMCID:{ident}"}[kind]
+    res, epmc_err = [], None
+    try:
+        url = ("https://www.ebi.ac.uk/europepmc/webservices/rest/search?format=json&resultType=core&pageSize=1&query="
+               + urllib.parse.quote(q))
+        res = json.loads(_epmc_get(url)).get("resultList", {}).get("result", [])
+    except Exception as exc:
+        epmc_err = exc
+        log.warning("[article] Europe PMC lookup failed (%s): trying NCBI", type(exc).__name__)
+    if not res:   # backup: PubMed / PMC (pmc.ncbi.nlm.nih.gov)
+        try:
+            na = ncbi_articles.fetch_article(kind, ident)
+        except Exception as exc:
+            return {"ok": False, "error": f"lookup failed in Europe PMC ({type(epmc_err).__name__ if epmc_err else 'not found'}) and NCBI ({type(exc).__name__})"}
+        if not na:
+            return {"ok": False, "error": ("Europe PMC could not be reached and the article is not in NCBI PubMed/PMC" if epmc_err
+                                           else "not found in Europe PMC or NCBI PubMed/PMC")}
+        res = [na]
+    a = res[0]
+    pmcid = a.get("pmcid") or ""
+    info = {"ok": True, "title": a.get("title", ""), "journal": a.get("journalTitle") or ((a.get("journalInfo") or {}).get("journal") or {}).get("title", ""), "year": a.get("pubYear", ""),
+            "doi": a.get("doi", ""), "pmid": a.get("pmid", ""), "pmcid": pmcid, "full_text": False,
+            "authors": a.get("authorString", "")}
+    text = ""
+    if pmcid and a.get("isOpenAccess") == "Y":
+        for src in (("ncbi",) if a.get("_src") else ("epmc", "ncbi")):
+            try:
+                if src == "epmc":
+                    text = _jats_to_text(_epmc_get(f"https://www.ebi.ac.uk/europepmc/webservices/rest/{pmcid}/fullTextXML", 40))
+                else:
+                    text = _jats_to_text(ncbi_articles.fetch_full_text_xml(pmcid))
+                info["full_text"] = bool(text.strip())
+                if info["full_text"]:
+                    break
+            except Exception as exc:
+                log.warning("[article] full text of %s from %s failed: %s", pmcid, src, type(exc).__name__)
+    abstract = " ".join(re.sub(r"<[^>]+>", " ", a.get("abstractText", "") or "").split())
+    if abstract:
+        text = "ABSTRACT: " + abstract + ("\n\nFULL TEXT:\n" + text if info["full_text"] else "")
+    info["text"] = text[:_ART_MAX_CHARS]
+    info["truncated"] = len(text) > _ART_MAX_CHARS
+    if not info["text"].strip():
+        return {"ok": False, "error": "no abstract or open-access text is available"}
+    return info
+
+
+def articles_context(message: str) -> tuple:
+    """(context text for the model, short note for the user) for the DOIs / PMIDs / PMCIDs in the message"""
+    ids = _article_ids(message)
+    if not ids:
+        return "", ""
+    with ThreadPoolExecutor(max_workers=len(ids), thread_name_prefix="article") as ex:
+        arts = list(ex.map(lambda kv: fetch_article(*kv), ids))
+    blocks, notes = [], []
+    for (kind, ident), a in zip(ids, arts):
+        if not a.get("ok"):
+            notes.append(f"{ident}: {a.get('error')}")
+            continue
+        kind_txt = "full text (open access)" if a["full_text"] else "abstract only (the full text is not open access)"
+        head = (f"=== ARTICLE {ident} | {a['title']} | {a['authors']} | {a['journal']} {a['year']} | "
+                f"DOI {a['doi']} PMID {a['pmid']} {a['pmcid']} | {kind_txt}{' | truncated' if a.get('truncated') else ''} ===")
+        blocks.append(head + "\n" + a["text"])
+        notes.append(f"{ident}: {kind_txt} - {a['title'][:90]}")
+    ctx = ""
+    if blocks:
+        ctx = ("The application downloaded the article(s) the user named. Their text follows; base your review on it and "
+               "say when only the abstract was available.\n\n" + "\n\n".join(blocks))
+    return ctx, "; ".join(notes)
+
+
 class LLMChatRequest(BaseModel):
     message: str
     history: Optional[List[Dict[str, Any]]] = []
     llm:     Optional[Dict[str, Any]] = None
+    system:  Optional[str] = None      # replaces the default system prompt (used by structured-output requests)
+
+
+class RelationArticlesRequest(BaseModel):
+    source:   List[str]            # names of the first entity (name first, then aliases)
+    target:   List[str]
+    reltype:  Optional[str] = ""
+    effect:   Optional[str] = ""
+    count:    Optional[int] = 10
+    refs:     Optional[List[Dict[str, Any]]] = None   # references of the relation in the graph: [{pmid, doi}]
+    llm:      Optional[Dict[str, Any]] = None
+
+
+def _epmc_phrase_group(names: List[str], field: str = "TITLE_ABS:") -> str:
+    cleaned = []
+    for n in names[:10]:
+        n = re.sub(r'["\\]', " ", str(n or "")).strip()
+        if len(n) >= 2 and n.lower() not in [c.lower() for c in cleaned]:
+            cleaned.append(n)
+    return "(" + " OR ".join(f'{field}"{n}"' for n in cleaned) + ")" if cleaned else ""
+
+
+def _epmc_search_both(req, extra: str, page_size: int, result_type: str) -> list:
+    """Europe PMC first; when it fails or finds nothing, the same search in NCBI PubMed/PMC (pmc.ncbi.nlm.nih.gov). Rows carry "_src" when from NCBI."""
+    epmc_err = None
+    rows: list = []
+    try:
+        rows = _epmc_search_both_epmc(req, extra, page_size, result_type)
+    except Exception as exc:
+        epmc_err = exc
+        log.warning("[articles] Europe PMC search failed (%s): trying NCBI", type(exc).__name__)
+    if rows:
+        return rows
+    try:
+        rows = ncbi_articles.search_articles(req.source, req.target, req.refs, page_size, full_text_only="HAS_FT" in extra)
+    except Exception as exc:
+        log.warning("[articles] NCBI search failed: %s", type(exc).__name__)
+        if epmc_err is not None:
+            raise epmc_err
+        raise
+    if rows:
+        log.info("[articles] %d articles from NCBI PubMed/PMC", len(rows))
+    return rows
+
+
+def _src_label(rows: list) -> str:
+    srcs = {x.get("_src") or "Europe PMC" for x in rows}
+    return " + ".join(sorted(srcs)) if srcs else "Europe PMC"
+
+
+def _epmc_search_both_epmc(req, extra: str, page_size: int, result_type: str) -> list:
+    """The most recent articles about the relation, newest first:
+    1. the references that support the relation in the graph (the articles the relation came from; their text often names the entities
+       differently from the graph, or only in the body, so a title/abstract search would miss them);
+    2. then articles that mention both entities in the title or abstract, until page_size is reached"""
+    import urllib.parse
+    out, seen = [], set()
+    def key(x):
+        return x.get("pmcid") or x.get("pmid") or x.get("doi") or x.get("id")
+    def add(rows):
+        for x in rows:
+            k = key(x)
+            if k and k not in seen:
+                seen.add(k)
+                out.append(x)
+    refs = [r for r in (req.refs or []) if isinstance(r, dict)]
+    ids = []
+    for r in refs[:120]:
+        p, d = str(r.get("pmid") or "").strip(), str(r.get("doi") or "").strip()
+        if p.isdigit():
+            ids.append(f"(EXT_ID:{p} AND SRC:MED)")
+        elif d and re.match(r"^10\.\d{4,9}/\S+$", d):
+            ids.append('DOI:"' + d.replace('"', '') + '"')
+    for c in range(0, len(ids), 20):
+        query = "(" + " OR ".join(ids[c:c + 20]) + f") AND {extra}"
+        url = ("https://www.ebi.ac.uk/europepmc/webservices/rest/search?format=json&resultType=%s&pageSize=100&query=%s"
+               % (result_type, urllib.parse.quote(query)))
+        try:
+            add(json.loads(_epmc_get(url)).get("resultList", {}).get("result", []))
+        except Exception as exc:
+            log.warning("[epmc] references lookup failed: %s", type(exc).__name__)
+    out.sort(key=lambda x: str(x.get("firstPublicationDate") or x.get("pubYear") or ""), reverse=True)
+    out = out[:page_size]
+    if len(out) < page_size:
+        a, b = _epmc_phrase_group(req.source), _epmc_phrase_group(req.target)
+        if a and b:
+            query = f"{a} AND {b} AND {extra} sort_date:y"
+            url = ("https://www.ebi.ac.uk/europepmc/webservices/rest/search?format=json&resultType=%s&pageSize=%d&query=%s"
+                   % (result_type, page_size, urllib.parse.quote(query)))
+            add(json.loads(_epmc_get(url)).get("resultList", {}).get("result", []))
+            out = out[:page_size]
+    return out
+
+
+@app.post("/relation-articles")
+def relation_articles(req: RelationArticlesRequest):
+    """The most recent articles that mention both entities of a relation (Europe PMC): their abstracts are summarised by the LLM as bullet points"""
+    import urllib.parse
+    a, b = _epmc_phrase_group(req.source), _epmc_phrase_group(req.target)
+    if not a or not b:
+        return {"reply": "The relation has no entity names to search for."}
+    n = max(1, min(int(req.count or 10), 25))
+    try:
+        arts = _epmc_search_both(req, "HAS_ABSTRACT:y", n, "core")
+    except Exception as exc:
+        log.warning("[relation-articles] search failed: %s", type(exc).__name__)
+        return {"reply": f"The article search failed ({type(exc).__name__}). Neither Europe PMC nor NCBI PubMed/PMC could be reached from the agent service."}
+    if not arts:
+        return {"reply": f"No articles mentioning both {req.source[0]} and {req.target[0]} were found in Europe PMC or NCBI PubMed/PMC."}
+    blocks, listing = [], []
+    for i, x in enumerate(arts, 1):
+        abstract = " ".join(re.sub(r"<[^>]+>", " ", x.get("abstractText", "") or "").split())[:3500]
+        ids = " ".join(v for v in (("PMID " + x["pmid"]) if x.get("pmid") else "", ("DOI " + x["doi"]) if x.get("doi") else "") if v)
+        head = f"[{i}] {x.get('title', '')} ({x.get('authorString', '')[:80]}; {x.get('pubYear', '')}) {ids}"
+        blocks.append(head + "\nABSTRACT: " + abstract)
+        listing.append(head)
+    rel = f"{req.source[0]} -> {req.target[0]}" + (f" ({req.reltype}{', ' + req.effect if req.effect else ''})" if req.reltype else "")
+    system_prompt = ("You are a careful biomedical literature analyst. Use only the abstracts you are given; do not add facts from memory.")
+    prompt = (f"These are the {len(arts)} most recent articles that mention both entities of the relation {rel}.\n\n"
+              + "\n\n".join(blocks)
+              + "\n\nProvide a short synopsis of the findings of each article as bullet points: one bullet per article, starting with its number [n] and "
+                "the year, stating what it found about the two entities (direction and effect if reported, model system if known). "
+                "If an article only mentions them without a finding about their relationship, say so in a few words. "
+                "End with one bullet 'Overall' saying whether these articles support the relation.")
+    llm = _effective_llm(req.llm)
+    reply, _t = _call_llm_with_retries([{"role": "user", "content": prompt}], llm, system_prompt)
+    log.info("[relation-articles] %d articles", len(arts))
+    return {"reply": f"*{len(arts)} most recent articles for {rel} ({_src_label(arts)})*\n\n" + reply + "\n\n---\n" + "\n".join(listing)}
+
+
+_METHODS_TITLE_RE = re.compile(r"\b(materials?\s*(and|&)\s*methods?|methods?|experimental (procedures|section|design)|methodology|study design)\b", re.I)
+_METHODS_MAX_CHARS = 7000   # per article
+
+
+def _jats_methods(xml_bytes: bytes) -> str:
+    """text of the Materials & Methods section(s) of a JATS full-text article ('' when it has none)"""
+    try:
+        from defusedxml import ElementTree as ET
+    except ImportError:
+        import xml.etree.ElementTree as ET
+    root = ET.fromstring(xml_bytes)
+    body = root.find(".//body")
+    if body is None:
+        return ""
+    def sec_text(sec) -> str:
+        out = []
+        for el in sec.iter():
+            tag = el.tag.split("}")[-1]
+            if tag == "title":
+                t = " ".join("".join(el.itertext()).split())
+                if t:
+                    out.append("\n## " + t)
+            elif tag == "p":
+                t = " ".join("".join(el.itertext()).split())
+                if t:
+                    out.append(t)
+        return "\n".join(out)
+    found = []
+    for sec in body.findall("sec"):                      # top-level sections only: subsections are inside their parent
+        stype = (sec.get("sec-type") or "").lower()
+        title_el = sec.find("title")
+        title = " ".join("".join(title_el.itertext()).split()) if title_el is not None else ""
+        if "method" in stype or "materials" in stype or (title and _METHODS_TITLE_RE.search(title) and len(title) < 60):
+            found.append(sec_text(sec))
+    return "\n\n".join(f for f in found if f.strip())
+
+
+@app.post("/relation-methods")
+def relation_methods(req: RelationArticlesRequest):
+    """Materials & Methods sections of the most recent open-access full-text articles that mention both entities of a relation, summarised by the LLM"""
+    import urllib.parse
+    a, b = _epmc_phrase_group(req.source), _epmc_phrase_group(req.target)
+    if not a or not b:
+        return {"reply": "The relation has no entity names to search for."}
+    n = max(1, min(int(req.count or 10), 15))
+    # Europe PMC has no request for a single section: the whole JATS full text is downloaded and the Methods section cut out of it
+    try:
+        cand = [x for x in _epmc_search_both(req, "OPEN_ACCESS:y AND HAS_FT:y", min(n * 2, 30), "lite") if x.get("pmcid")]
+    except Exception as exc:
+        log.warning("[relation-methods] search failed: %s", type(exc).__name__)
+        return {"reply": f"The article search failed ({type(exc).__name__}). Neither Europe PMC nor NCBI PubMed/PMC could be reached from the agent service."}
+    if not cand:
+        return {"reply": f"No open-access full-text articles mentioning both {req.source[0]} and {req.target[0]} were found in Europe PMC or NCBI PubMed/PMC."}
+
+    def one(x):
+        for src in (("ncbi",) if x.get("_src") else ("epmc", "ncbi")):
+            try:
+                if src == "epmc":
+                    t = _jats_methods(_epmc_get(f"https://www.ebi.ac.uk/europepmc/webservices/rest/{x['pmcid']}/fullTextXML", 40))
+                else:
+                    t = _jats_methods(ncbi_articles.fetch_full_text_xml(x["pmcid"]))
+                if t.strip():
+                    return t
+            except Exception as exc:
+                log.warning("[relation-methods] %s from %s: %s", x.get("pmcid"), src, type(exc).__name__)
+        return ""
+    with ThreadPoolExecutor(max_workers=6, thread_name_prefix="methods") as ex:
+        texts = list(ex.map(one, cand[:n * 2]))
+    picked = [(x, t) for x, t in zip(cand, texts) if t.strip()][:n]
+    picked_rows = [x for x, _t in picked]
+    skipped = min(len(cand), n * 2) - len([1 for t in texts if t.strip()])
+    if not picked:
+        return {"reply": "None of the found articles has a recognisable Materials & Methods section."}
+    blocks, listing = [], []
+    for i, (x, t) in enumerate(picked, 1):
+        head = f"[{i}] {x.get('title', '')} ({x.get('authorString', '')[:80]}; {x.get('pubYear', '')}) {x.get('pmcid', '')}" + (f" PMID {x['pmid']}" if x.get("pmid") else "")
+        blocks.append(head + "\nMATERIALS & METHODS:\n" + t[:_METHODS_MAX_CHARS])
+        listing.append(head)
+    rel = f"{req.source[0]} -> {req.target[0]}" + (f" ({req.reltype}{', ' + req.effect if req.effect else ''})" if req.reltype else "")
+    system_prompt = "You are a careful biomedical methods reviewer. Use only the Methods text you are given; do not add facts from memory."
+    prompt = (f"These are the Materials & Methods sections of {len(picked)} recent open-access articles that mention both entities of the relation {rel}.\n\n"
+              + "\n\n".join(blocks)
+              + "\n\nSummarize the methods of each article as bullet points: one bullet per article, starting with its number [n] and the title in a few words, "
+                "then the experimental system (species, cell lines, patients), the key interventions or perturbations (doses, knockdown/overexpression, drugs), "
+                "the main assays and readouts, and the sample size and statistics if given. "
+                "End with one bullet 'Common approaches' that lists the methods shared by several articles.")
+    llm = _effective_llm(req.llm)
+    reply, _t = _call_llm_with_retries([{"role": "user", "content": prompt}], llm, system_prompt)
+    log.info("[relation-methods] %d articles", len(picked))
+    note = f" ({skipped} more had no Methods section or could not be downloaded)" if skipped > 0 else ""
+    return {"reply": f"*Methods of {len(picked)} most recent open-access articles for {rel} ({_src_label(picked_rows)}){note}*\n\n" + reply + "\n\n---\n" + "\n".join(listing)}
 
 
 @app.post("/llm-chat")
@@ -1711,9 +2095,29 @@ def llm_chat(req: LLMChatRequest, request: Request):
         content = h.get("content", "")
         if role in ("user", "assistant") and content:
             messages.append({"role": role, "content": content})
-    messages.append({"role": "user", "content": req.message})
+    # DOIs / PMIDs / PMC ids in the message: the app downloads the articles (Europe PMC) and gives their text to the model
+    art_ctx, art_note = '', ''
+    try:
+        art_ctx, art_note = articles_context(req.message)
+    except Exception as exc:
+        log.warning("[llm-chat] article download failed: %s", type(exc).__name__)
+    if art_ctx:
+        messages.append({"role": "user", "content": art_ctx + "\n\n=== USER MESSAGE ===\n" + req.message})
+    else:
+        messages.append({"role": "user", "content": req.message})
 
+    if req.system:
+        system_prompt = str(req.system)[:4000]
     reply, _was_truncated = _call_llm_with_retries(messages, llm, system_prompt)
+    # some providers occasionally answer with an empty text: ask again (twice at most) before giving up
+    for _try in range(2):
+        if (reply or "").strip():
+            break
+        log.warning("[llm-chat] empty reply from the model, retrying (%d/2)", _try + 1)
+        time.sleep(1.0)
+        reply, _was_truncated = _call_llm_with_retries(messages, llm, system_prompt)
+    if art_note:
+        reply = f"*Articles loaded - {art_note}*\n\n" + reply
     log.info("[llm-chat] user=%r truncated=%s", username, _was_truncated)  # %r escapes CR/LF (log injection)
     return {"reply": reply}
 
