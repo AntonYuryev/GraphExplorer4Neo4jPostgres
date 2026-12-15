@@ -511,6 +511,15 @@ function saveUsers(users) {
     return { directory: dir };
   };
 
+  const cleanMedscan = (m) => {
+    if (!m || typeof m !== 'object') return undefined;
+    const dir = m.installDir, lic = m.license;
+    if (typeof dir !== 'string' || !dir.length || dir.length > PATH_STR_MAX) return undefined;
+    if (typeof lic !== 'string' || !lic.length || lic.length > 1000) return undefined;
+    const carts = Array.isArray(m.cartridges) ? m.cartridges.filter(c => typeof c === 'string' && c.length && c.length < 100).slice(0, 50) : undefined;
+    return carts ? { installDir: dir, license: lic, cartridges: carts } : { installDir: dir, license: lic };
+  };
+
   const API_KEY_MAX = 1000;
   const MODEL_MAX   = 300;
   const URL_MAX     = 500;
@@ -546,10 +555,12 @@ function saveUsers(users) {
       const postgres = cleanConn(u.postgres, ['database', 'schema', 'username', 'password']);
       const pathwayCollection = cleanPathwayCollection(u.pathwayCollection);
       const llm = cleanLlm(u.llm);
+      const medscan = cleanMedscan(u.medscan);
       if (neo4j)    entry.neo4j    = neo4j;
       if (postgres) entry.postgres = postgres;
       if (pathwayCollection) entry.pathwayCollection = pathwayCollection;
       if (llm)      entry.llm      = llm;
+      if (medscan)  entry.medscan  = medscan;
       safe.push(entry);
     }
   }
@@ -1500,6 +1511,59 @@ function getPathwayIndexForUser(username) {
   _userPathwayIndexCache.set(username, entry);
   return entry;
 }
+
+// ─── Medscan (Elsevier NLP) settings — personal to each user ──────────────────────────────────────────────
+// The license key is also added by the server to the requests the Build graph chat sends to the agent service
+// (see the /api/agent/* proxy below), so the browser never has to send it with those requests.
+function _listCartridges(dir) {
+  try {
+    if (!dir || !fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) return [];
+    if (fs.existsSync(path.join(dir, 'locscan.ini'))) return [path.basename(dir).replace(/\.bin$/i, '')];
+    return fs.readdirSync(dir, { withFileTypes: true })
+      .filter(d => d.isDirectory() && /\.bin$/i.test(d.name) && fs.existsSync(path.join(dir, d.name, 'locscan.ini')))
+      .map(d => d.name.replace(/\.bin$/i, '')).sort();
+  } catch (e) { return []; }
+}
+function _getMedscanForUser(loginUsername) {
+  const u = loadUsers().find(x => x.username === loginUsername);
+  const m = (u && u.medscan) || {};
+  const carts = Array.isArray(m.cartridges) && m.cartridges.length ? m.cartridges : ['Standard'];   // only Standard by default
+  return { installDir: String(m.installDir || ''), license: String(m.license || ''), cartridges: carts };
+}
+app.get('/api/settings/my-medscan', dbLimiter, authMiddleware, (req, res) => {
+  const m = _getMedscanForUser(req.user.username);
+  res.json({ installDir: m.installDir, license: m.license, licenseSet: !!m.license, cartridges: m.cartridges, available: _listCartridges(m.installDir) });
+});
+app.get('/api/settings/my-medscan-cartridges', dbLimiter, authMiddleware, (req, res) => {
+  res.json({ available: _listCartridges(String(req.query.dir || '').trim().replace(/^"+|"+$/g, '')) });
+});
+app.post('/api/settings/my-medscan', dbLimiter, authMiddleware, (req, res) => {
+  const body = req.body || {};
+  const installDir = String(body.installDir || '').trim().replace(/^"+|"+$/g, '');
+  const newLicense = String(body.license || '').trim();
+  if (!installDir) return res.status(400).json({ error: 'Elsevier NLP Installation Directory is required.' });
+  if (!fs.existsSync(installDir) || !fs.statSync(installDir).isDirectory()) {
+    return res.status(400).json({ error: `Not a directory (or not accessible from the server): ${installDir}` });
+  }
+  if (!fs.existsSync(path.join(installDir, 'Standard.bin')) && !fs.existsSync(path.join(installDir, 'locscan.ini'))) {
+    return res.status(400).json({ error: 'The directory must contain the Standard.bin cartridge folder.' });
+  }
+  try {
+    const users = loadUsers();
+    const u = users.find(x => x.username === req.user.username);
+    if (!u) return res.status(404).json({ error: 'User not found' });
+    const license = newLicense || (u.medscan && u.medscan.license) || '';   // blank = keep the saved key
+    if (!license) return res.status(400).json({ error: 'Elsevier NLP License Key is required.' });
+    const avail = _listCartridges(installDir);
+    const picked = (Array.isArray(body.cartridges) ? body.cartridges.map(String) : ['Standard']).filter(c => avail.includes(c));
+    if (!picked.length) return res.status(400).json({ error: 'Tick at least one cartridge.' });
+    u.medscan = { installDir, license, cartridges: picked };
+    saveUsers(users);
+    res.json({ success: true });
+  } catch (err) {
+    res.status(500).json({ error: safeError(err) });
+  }
+});
 
 app.get('/api/settings/my-pathway-collection', dbLimiter, authMiddleware, (req, res) => {
   const directory = _resolvePathwayCollectionDirForUser(req.user.username);
@@ -4501,7 +4565,7 @@ function _doSpawnAgent() {
     agentArgs.push(AGENT_SCRIPT);
   }
   _agentProc = spawn(py, agentArgs, {
-    env: { ...process.env, AGENT_PORT: String(AGENT_PORT), PYTHONUNBUFFERED: '1' },
+    env: { ...process.env, AGENT_PORT: String(AGENT_PORT), PYTHONUNBUFFERED: '1', PYTHONIOENCODING: 'utf-8' },
     stdio: ['ignore', 'pipe', 'pipe']
   });
   _agentProc.on('error', (err) => {
@@ -4739,6 +4803,13 @@ app.all('/api/agent/*', dbLimiter, authMiddleware, async (req, res) => {
       const schema = await _fetchSchemaForConn(req.neo4j.driver, req.neo4j.database, req.neo4j.url);
       if (schema) await _pushSchemaToAgent(schema, req.neo4j, req.user.username, _resolvePgCfgForUser(req.user.username));
     } catch (e) { /* the request goes on; the agent answers that the schema is not loaded */ }
+  }
+
+  // Medscan: the license and the installation directory are this user's own settings, added here (never taken from the browser)
+  if (req.body && (agentPath.startsWith('/medscan-markup') || agentPath.startsWith('/build-graph'))) {
+    const ms = _getMedscanForUser(req.user.username);
+    req.body.license = ms.license;
+    req.body.install_dir = ms.installDir;
   }
 
   // Enrich current_graph: inline refs (sync) then DB refs (async, server-side)
@@ -6367,7 +6438,7 @@ app.get('/api/ranking/indications/cell', dbLimiter, authMiddleware, async (req, 
     }
     // ?input=1 ("Show as graph"): also the nodes the ranking started from (targets, variants, partners) and the database relations
     // between them and the nodes of the cell. Columns scored by modulators or secreting cells hold no input node at all.
-    let inputAdded = 0, inputRelations = 0;
+    let inputAdded = 0, inputRelations = 0, inputNames = [];
     if (req.query.input === '1') {
       let inList = Array.isArray(g.input) ? g.input.map(id => g.nodeById.get(id)).filter(Boolean) : [];
       if (!inList.length && req.neo4j) {
@@ -6392,6 +6463,7 @@ app.get('/api/ranking/indications/cell', dbLimiter, authMiddleware, async (req, 
           }
         } catch (e) { console.warn('input nodes by name:', e.message); }
       }
+      inputNames = [...new Set(inList.map(n => n.properties && (n.properties.Name || (Array.isArray(n.properties.Name) ? n.properties.Name[0] : '')) ).filter(x => typeof x === 'string' && x))];
       const have = new Set(nodes.map(n => n.id));
       inList.filter(n => !have.has(n.id)).forEach(n => { nodes.push(n); inputAdded++; });
       const inputSet = new Set(inList.map(n => n.id));
@@ -6439,7 +6511,7 @@ app.get('/api/ranking/indications/cell', dbLimiter, authMiddleware, async (req, 
       for (let i = nodes.length - 1; i >= 0; i--) if (nodes[i]._child && !used.has(nodes[i].id)) nodes.splice(i, 1);
       nodes.forEach(n => { delete n._child; });
     }
-    res.json({ nodes, edges, concepts: (sh.concepts || {})[String(req.query.column)] || [], snippets: sh.snippets, inputAdded, inputRelations });
+    res.json({ nodes, edges, concepts: (sh.concepts || {})[String(req.query.column)] || [], snippets: sh.snippets, inputAdded, inputRelations, inputNames });
   } catch (e) { res.status(500).json({ error: 'Could not read the supporting graph: ' + e.message }); }
 });
 
