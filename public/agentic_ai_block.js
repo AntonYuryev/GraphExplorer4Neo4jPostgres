@@ -106,7 +106,7 @@ function openAgenticPanel(mode) {
   // Called from menu (e.g., onclick="openAgenticPanel('summarize')")
   // Switch mode and open the panel
   console.log('[openAgenticPanel] Called with mode:', mode);
-  if (mode === 'summarize' || mode === 'text2cypher' || mode === 'llm') {
+  if (mode === 'summarize' || mode === 'text2cypher' || mode === 'llm' || mode === 'buildgraph') {
     switchAgentMode(mode);
   }
   toggleAgenticPanel();
@@ -167,6 +167,13 @@ async function agentSend() {
     console.log('[agentSend] Empty message, aborting');
     return;
   }
+  // Build graph chat: the text is a pathway description; the graph opens in a new graph tab (no LLM call)
+  if (_agentCurrentMode === 'buildgraph') {
+    input.value = '';
+    input.rows = 2;
+    await agentFindEntities(msg, true);     // Send = "Find entities", then the graph is built from that markup without waiting for approval
+    return;
+  }
   // Text2Cypher needs the database schema (and the Neo4j connection pushed with it). Right after an app restart the
   // agent can be opened before that has happened; then the LLM must not be called (it ended in the misleading
   // "Neo4j not configured" error). Ask the service now, and keep the typed text so the user can simply send again.
@@ -182,6 +189,7 @@ async function agentSend() {
     }
   }
   input.value = '';
+  input.rows = 2;
 
   _agentAppendMessage('user', msg);
   _agentChatHistory.push({ role: 'user', content: msg });
@@ -486,11 +494,16 @@ function formatCypher(cypher) {
 // ```cypher ... ``` blocks written by the LLM in its reply. Each one becomes a clickable box that loads
 // the statement into the Cypher editor — the statement the LLM PROPOSES (e.g. an update it does not run itself)
 // is not the same as generated_cypher, which is only the last query the agent executed (often a verification query).
+// A fenced block is only Cypher if it starts with a Cypher clause; diagrams, pathways and plain text in code
+// fences (common in LLM answers) must never be loaded into the query editor.
+function _agentLooksCypher(code) {
+  return /^\s*(\/\/[^\n]*\n\s*)*(MATCH|OPTIONAL\s+MATCH|WITH|CALL|CREATE|MERGE|UNWIND|RETURN|SET|DELETE|DETACH|REMOVE|EXPLAIN|PROFILE|SHOW|LOAD|FOREACH|USE)\b/i.test(code);
+}
 function _agentCypherBlocks(text) {
   var blocks = [], re = /```[ \t]*(?:cypher)?[ \t]*\n([\s\S]*?)(?:```|$)/gi, m;
   while ((m = re.exec(String(text || ''))) !== null) {
     var code = formatCypher(m[1].trim());
-    if (code) blocks.push(code);
+    if (code && _agentLooksCypher(code)) blocks.push(code);
   }
   return blocks;
 }
@@ -537,7 +550,15 @@ function _agentAppendMessage(role, content, cypher, results) {
         _hasFence = true;
         var _before = _text.slice(_last, _fm.index).replace(/\n+$/, '');
         if (_before) bubble.appendChild(document.createTextNode(_before));
-        if (_fm[1].trim()) bubble.appendChild(_agentMakeCypherBox(formatCypher(_fm[1].trim()), 'Click to load into the Cypher editor'));
+        if (_fm[1].trim()) {
+          var _cb = formatCypher(_fm[1].trim());
+          if (_agentLooksCypher(_cb)) bubble.appendChild(_agentMakeCypherBox(_cb, 'Click to load into the Cypher editor'));
+          else {
+            var _pb = _agentMakeCypherBox(_fm[1].replace(/\s+$/, ''), '');
+            _pb.onclick = null; _pb.style.cursor = 'text'; _pb.title = '';
+            bubble.appendChild(_pb);
+          }
+        }
         _last = _fenceRe.lastIndex;
       }
       if (_hasFence) {
@@ -1003,12 +1024,13 @@ function agentClearChat() {
   var bar = document.getElementById('agent-cypher-bar');
   if (bar) bar.style.display = 'none';
   var container = document.getElementById('agent-chat-messages');
-  if (container) container.innerHTML = '<div style="text-align:center;color:#5a6080;font-size:12px;padding:20px 0">Ask anything about your graph &mdash; I can translate natural language to Cypher, run queries, and chain multi-step workflows.</div>';
+  var _welcome = _agentCurrentMode === 'buildgraph' ? 'Describe a pathway in text (one step per sentence, source first, for example "Hyperglycemia increases glucose. Glucose activates OGT.") and press Send. The entities are looked up in the database and the pathway is shown as a graph.' : 'Ask anything about your graph &mdash; I can translate natural language to Cypher, run queries, and chain multi-step workflows.';
+  if (container) container.innerHTML = '<div style="text-align:center;color:#5a6080;font-size:12px;padding:20px 0">' + _welcome + '</div>';
 }
 
 // ── Agent mode switching ─────────────────────────────────────────────────────
 function switchAgentMode(mode) {
-  var validModes = { 'text2cypher': 1, 'summarize': 1, 'llm': 1 };
+  var validModes = { 'text2cypher': 1, 'summarize': 1, 'llm': 1, 'buildgraph': 1 };
   if (!mode || !validModes[mode]) {
     console.log('[switchAgentMode] Invalid mode:', mode);
     return;
@@ -1020,8 +1042,30 @@ function switchAgentMode(mode) {
   // Only clear chat when the mode actually changes — not when the panel is merely
   // closed and reopened in the same mode.  The user must press "Clear chat" to
   // wipe the history explicitly.
+  // Each mode keeps its own conversation: the current chat is stashed when
+  // leaving a mode and restored when coming back to it.
   if (_prevMode !== mode) {
-    agentClearChat();
+    window._agentModeChats = window._agentModeChats || {};
+    var _box = document.getElementById('agent-chat-messages');
+    var _bar = document.getElementById('agent-cypher-bar');
+    if (_prevMode) {
+      window._agentModeChats[_prevMode] = {
+        history: _agentChatHistory,
+        cypher: _agentLastCypher,
+        html: _box ? _box.innerHTML : '',
+        scroll: _box ? _box.scrollTop : 0,
+        barShown: !!(_bar && _bar.style.display !== 'none')
+      };
+    }
+    var _saved = window._agentModeChats[mode];
+    if (_saved) {
+      _agentChatHistory = _saved.history;
+      _agentLastCypher  = _saved.cypher;
+      if (_box) { _box.innerHTML = _saved.html; _box.scrollTop = _saved.scroll; }
+      if (_bar) _bar.style.display = _saved.barShown ? '' : 'none';
+    } else {
+      agentClearChat();
+    }
   }
 
   // Update tab highlighting
@@ -1035,6 +1079,7 @@ function switchAgentMode(mode) {
   if (title) {
     title.textContent = mode === 'summarize' ? '🤖 Summarize'
                       : mode === 'llm'       ? '🤖 LLM'
+                      : mode === 'buildgraph' ? '🕸 Text2graph'
                       :                        '🤖 Text2Cypher';
   }
 
@@ -1043,10 +1088,16 @@ function switchAgentMode(mode) {
   if (input) {
     input.placeholder = mode === 'summarize'
       ? 'Ask a question about the current graph and its references…'
+      : mode === 'buildgraph'
+      ? 'Paste or type a pathway description (for example "A increases B. B activates C.") and press Send (finds the entities with Medscan and builds the graph) or Find entities (shows the markup first)…'
       : mode === 'llm'
-      ? 'Ask anything — general biology, mechanisms, drugs, diseases…'
+      ? 'Ask anything — general biology, mechanisms, drugs, diseases… Put a DOI or PMID in the message to have that article downloaded and reviewed.'
       : 'Ask anything about your graph…';
   }
+
+  // "Find entities" (Medscan markup of the pathway text) belongs to the Build graph chat
+  var findBtn = document.getElementById('agent-find-entities-btn');
+  if (findBtn) findBtn.style.display = mode === 'buildgraph' ? '' : 'none';
 
   // Show summarize-only action buttons only in summarize mode
   var summarizeBar = document.getElementById('agent-summarize-actions');
@@ -1114,6 +1165,106 @@ function agentSummarizeSelected() {
   var refPart = selectedTotalRefs > 0 ? ' supported by ' + selectedTotalRefs + ' references' : '';
   input.value = 'Summarize the ' + selectedEdges + ' selected relation(s)' + refPart + ' and ' + selectedNodes + ' selected node(s) using their supporting sentences and references.';
   agentSend();
+}
+
+// ── Right-click on a relation: "Summarize evidence" / "Summarize 10 recent articles" ─────────────────────────────
+// "Summarize evidence": only this relation is selected and the Summarize agent gets the same prompt as the "Summarize All" button
+function summarizeEvidenceFromContext() {
+  hideContextMenu();
+  if (!contextTarget || contextTarget.type !== 'edge' || !cy) return;
+  var e = cy.getElementById(contextTarget.id);
+  if (!e || !e.length) return;
+  cy.elements().unselect();
+  e.select();
+  if (typeof updateSelectionInfo === 'function') updateSelectionInfo();
+  agentSummarizeAll();
+}
+
+// names of a canvas node: its label first, then its aliases from the graph data
+async function _agentNodeNames(cyNode) {
+  var names = [];
+  var lab = cyNode.data('label') || cyNode.data('Name') || '';
+  if (lab) names.push(String(lab));
+  var gn = (graphData && graphData.nodes || []).find(function(n) { return String(n.id) === String(cyNode.id()); });
+  var al = gn && gn.properties ? (gn.properties.Alias || gn.properties.alias) : null;
+  if (al) (Array.isArray(al) ? al : String(al).split(';')).forEach(function(x) {
+    x = String(x).trim();
+    if (x && names.indexOf(x) < 0 && names.length < 6) names.push(x);
+  });
+  // synonyms of the entity from the database (nodes of evidence graphs carry only a name): the articles often use another name, e.g. TDP-43 for TARDBP
+  var urn = cyNode.data('URN') || cyNode.data('urn');
+  if (urn) {
+    try {
+      var pr = await api('/api/nodes/load-properties', { urns: [String(urn)], properties: ['Alias'] });
+      var av = pr && pr.byUrn && pr.byUrn[String(urn)] ? pr.byUrn[String(urn)].Alias : '';
+      String(av || '').split(/\s*\|\s*|;/).forEach(function(x) {
+        x = x.trim();
+        if (x.length >= 3 && names.length < 10 && names.map(function(m) { return m.toLowerCase(); }).indexOf(x.toLowerCase()) < 0) names.push(x);
+      });
+    } catch (e) { /* the name alone is used */ }
+  }
+  return names;
+}
+
+// "Summarize 10 recent articles": the agent service finds the 10 most recent articles that mention both entities
+// (Europe PMC) and the LLM writes a bullet-point synopsis of their findings
+// PMIDs / DOIs of the references that support the relation: the articles it came from
+async function _agentEdgeRefs(cyEdge) {
+  var relId = cyEdge.data('relId'), relIds = cyEdge.data('relIds') || (relId ? [relId] : []);
+  var rows = (relId && typeof refsCache !== 'undefined' && refsCache[relId]) || null;
+  if (!rows || !rows.length) {
+    try { if (relIds.length) rows = await api('/api/references', { relationIds: relIds, sources: window._activeSourceFilter || undefined }); } catch (e) { rows = null; }
+  }
+  if (!rows || !rows.length) {
+    var raw = (graphData && graphData.edges || []).find(function(ge) { return ge.id === cyEdge.id(); });
+    rows = raw && raw.properties && Array.isArray(raw.properties.references) ? raw.properties.references : [];
+  }
+  var seen = {}, out = [];
+  (rows || []).forEach(function(r) {
+    var pmid = String(r.pmid || r.PMID || '').trim(), doi = String(r.doi || r.DOI || '').trim();
+    var k = pmid || doi;
+    if (!k || seen[k]) return;
+    seen[k] = 1;
+    out.push({ pmid: pmid, doi: doi });
+  });
+  return out;
+}
+
+function summarizeRecentArticlesFromContext() { return _summarizeRelationLiterature('articles'); }
+async function _summarizeRelationLiterature(kind) {
+  hideContextMenu();
+  if (!contextTarget || contextTarget.type !== 'edge' || !cy) return;
+  var e = cy.getElementById(contextTarget.id);
+  if (!e || !e.length) return;
+  var s = e.source(), t = e.target();
+  var sn = await _agentNodeNames(s), tn = await _agentNodeNames(t);
+  if (!sn.length || !tn.length) { showAlignHint('The relation has no entity names to search for.'); return; }
+  if (_agentCurrentMode !== 'llm') switchAgentMode('llm');
+  if (!_agentPanelOpen) toggleAgenticPanel();
+  var relType = e.data('relType') || '', effect = e.data('effect') || '';
+  var msg = (kind === 'methods' ? 'Summarize the methods of the 10 most recent full-text articles about ' : 'Summarize the 10 most recent articles about ') + sn[0] + ' \u2192 ' + tn[0] + (relType ? ' (' + relType + (effect ? ', ' + effect : '') + ')' : '');
+  _agentAppendMessage('user', msg);
+  _agentChatHistory.push({ role: 'user', content: msg });
+  var sendBtn = document.getElementById('agent-send-btn'), thinking = document.getElementById('agent-thinking-indicator');
+  if (sendBtn) sendBtn.disabled = true;
+  if (thinking) thinking.style.display = 'inline';
+  try {
+    var refs = await _agentEdgeRefs(e);
+    var r = await api(kind === 'methods' ? '/api/agent/relation-methods' : '/api/agent/relation-articles', { source: sn, target: tn, reltype: relType, effect: effect, count: 10, refs: refs, llm: {} });
+    var reply = r.reply || '(no reply)';
+    _agentChatHistory.push({ role: 'assistant', content: reply });
+    _agentAppendMessage('assistant', reply);
+  } catch (err) {
+    _agentAppendMessage('assistant', 'Could not summarize the ' + (kind === 'methods' ? 'methods' : 'articles') + ': ' + (err.message || err));
+  } finally {
+    if (sendBtn) sendBtn.disabled = false;
+    if (thinking) thinking.style.display = 'none';
+  }
+}
+
+// "Summarize methods": Materials & Methods sections of the 10 most recent open-access full-text articles about the relation
+function summarizeMethodsFromContext() {
+  return _summarizeRelationLiterature('methods');
 }
 
 // Enable/disable the "Summarize selected" button based on current Cytoscape selection.
@@ -1939,4 +2090,164 @@ function _initAgenticAI() {
       json_mode:   !!d.json_mode,
     });
   }).catch(function() {});
+}
+
+// ── Build a graph from pathway text ──────────────────────────────────────────
+// the "Build graph" chat (text of the input box) and "Build graph from selection" (floating button over text selected in
+// the chat) send the text to /api/agent/build-graph, which calls parse_build_graph_message() (text2cypher_agent.py).
+// It returns the graph (nodes, edges); the app opens it in a new graph tab.
+var _selBtn = null;
+
+function _agentSelectionText() {
+  var sel = window.getSelection ? window.getSelection() : null;
+  var box = document.getElementById('agent-chat-messages');
+  if (!sel || sel.isCollapsed || !box || !sel.rangeCount) return '';
+  var node = sel.getRangeAt(0).commonAncestorContainer;
+  if (!box.contains(node.nodeType === 1 ? node : node.parentNode)) return '';
+  return String(sel.toString() || '').trim();
+}
+
+function _agentUpdateSelectionButton() {
+  var txt = _agentSelectionText();
+  if (!txt || txt.length < 8) { if (_selBtn) _selBtn.style.display = 'none'; return; }
+  if (!_selBtn) {
+    _selBtn = document.createElement('button');
+    _selBtn.textContent = '🕸 Text2graph from selection';
+    _selBtn.title = 'Build a graph from the selected text';
+    _selBtn.style.cssText = 'position:fixed;z-index:6000;padding:5px 11px;background:#4f8ef7;border:none;border-radius:5px;color:#fff;font-size:12px;font-weight:600;cursor:pointer;box-shadow:0 2px 8px rgba(0,0,0,.5)';
+    _selBtn.onmousedown = function(e) { e.preventDefault(); };   // keep the selection
+    _selBtn.onclick = function() { var t = _agentSelectionText(); _selBtn.style.display = 'none'; if (t) agentBuildGraph(t); };
+    document.body.appendChild(_selBtn);
+  }
+  var r = window.getSelection().getRangeAt(0).getBoundingClientRect();
+  _selBtn.style.display = '';
+  _selBtn.style.left = Math.max(8, Math.min(window.innerWidth - 230, r.left)) + 'px';
+  _selBtn.style.top  = Math.max(8, r.top - 34) + 'px';
+}
+document.addEventListener('mouseup', function(e) {
+  if (_selBtn && e.target === _selBtn) return;
+  setTimeout(_agentUpdateSelectionButton, 0);
+});
+document.addEventListener('keyup', function(e) { if (e.key === 'Shift' || /^Arrow/.test(e.key)) _agentUpdateSelectionButton(); });
+
+// Extract {entities:[{name,abbr,synonyms}], relations:[{source,target,effect}]} from free text.
+
+var _agentBuildBusy = false;
+async function agentBuildGraph(text) {
+  if (_agentBuildBusy) return;
+  _agentBuildBusy = true;
+  var btn = document.getElementById('agent-send-btn');
+  if (btn) { btn.disabled = true; btn.style.opacity = '0.5'; }
+  _agentAppendMessage('assistant', '\uD83D\uDD78 Building the graph\u2026');
+  try {
+    var creds = await api('/api/db-credentials', null, 'GET');
+    var g = await api('/api/agent/build-graph', { message: text, db_credentials: creds });
+    if (!g || !g.nodes || !g.nodes.length) {
+      _agentAppendMessage('assistant', 'No entities of this text were found in the database, so there is no graph to show.');
+      return;
+    }
+    createNewTab('Pathway: ' + text.replace(/ID\{[^=}]*=([^}]*)\}/g, '$1').replace(/\s+/g, ' ').slice(0, 50));
+    mergeGraphData({ nodes: g.nodes, edges: g.edges || [] });
+    updateStats();
+    applyStyle('effect');
+    applyLayout('dagre');
+    _agentAppendMessage('assistant', '\u2705 Graph with ' + g.nodes.length + ' nodes and ' + (g.edges || []).length + ' relations is shown in the graph view.');
+  } catch (e) {
+    _agentAppendMessage('assistant', 'Text2graph failed: ' + (e && e.message ? e.message : e));
+  } finally {
+    _agentBuildBusy = false;
+    if (btn) { btn.disabled = false; btn.style.opacity = ''; }
+  }
+}
+
+// ── Build graph chat: "Find entities" (Medscan markup) ───────────────────────────────────────────────────────
+// The text of the input box is marked up by Medscan (/api/agent/medscan-markup: the sentence pipeline up to conceptscan).
+// The marked-up text is shown in a clickable box; clicking it sends the text, with every marked entity written under its
+// database name, to the graph builder (parse_BuildGraph_message): one sentence = entities linked in the order they are mentioned.
+var _agentMarkupColors = { Protein: '#2f6f4f', SmallMol: '#8a5a1f', Disease: '#7a2f3f', CellProcess: '#4a3f8a', CellType: '#1f6a7a', Complex: '#2f6f4f', FunctionalClass: '#2f6f4f' };
+
+// textArg / auto: used by Send, which gives the text itself and builds the graph straight after the markup (auto = true)
+async function agentFindEntities(textArg, auto) {
+  var input = document.getElementById('agent-input');
+  var txt = typeof textArg === 'string' ? textArg.trim() : (input ? String(input.value || '').trim() : '');
+  if (txt.length < 3) {
+    _agentAppendMessage('assistant', 'Paste or type the pathway description in the box below first, then press 🔍 Find entities.');
+    return;
+  }
+  if (typeof textArg !== 'string') { input.value = ''; input.rows = 2; }
+  _agentAppendMessage('user', txt);
+  var btn = document.getElementById('agent-find-entities-btn');
+  if (btn) { btn.disabled = true; btn.style.opacity = '0.5'; }
+  var r = null;
+  try {
+    r = await api('/api/agent/medscan-markup', { text: txt });
+    _agentAppendMarkupBox(r);
+  } catch (e) {
+    _agentAppendMessage('assistant', 'Find entities failed: ' + (e && e.message ? e.message : e));
+  } finally {
+    if (btn) { btn.disabled = false; btn.style.opacity = ''; }
+  }
+  if (auto && r && r.markup) await agentBuildGraph(r.markup);
+}
+
+function _agentAppendMarkupBox(r) {
+  var container = document.getElementById('agent-chat-messages');
+  if (!container) return;
+  var bubble = document.createElement('div');
+  bubble.style.cssText = 'max-width:96%;padding:10px 14px;border-radius:10px;font-size:13px;line-height:1.55;word-break:break-word;align-self:flex-start;background:#1e2a45;color:#c8d0e8;border-bottom-left-radius:3px';
+  var head = document.createElement('div');
+  head.textContent = (r.entity_count || 0) + ' entities marked by Medscan' + ((r.cartridges || []).length ? ' (cartridges: ' + r.cartridges.join(', ') + '). Where the cartridges marked a sentence differently, every version is shown, with the cartridges that produced it' : '') + '. If the markup is right, click the text below to build the graph from all versions.';
+  if (r.failed && Object.keys(r.failed).length) head.textContent += ' Failed cartridges: ' + Object.keys(r.failed).join(', ') + '.';
+  var abbrs = Object.keys(r.abbreviations || {});
+  if (abbrs.length) head.textContent += ' Abbreviations defined in the text: ' + abbrs.map(function(a) { return a + ' = ' + r.abbreviations[a]; }).join('; ') + '.';
+  bubble.appendChild(head);
+  var box = document.createElement('div');
+  box.style.cssText = 'margin-top:8px;background:#0d1220;border:1px solid #2a4a7f;border-radius:6px;padding:8px 10px;font-size:12px;color:#c8d0e8;white-space:pre-wrap;word-break:break-word;cursor:pointer;line-height:1.9';
+  box.title = 'Click to build the graph from this text';
+  box.setAttribute('data-markup', r.markup || '');
+  box.setAttribute('onclick', 'agentBuildGraphFromMarkup(this)');
+  (r.sentences || []).forEach(function(sent, si) {
+    var versions = sent.versions || (sent.segments ? [{ segments: sent.segments, cartridges: [] }] : []);
+    versions.forEach(function(ver, vi) {
+      var line = document.createElement('div');
+      if (vi > 0) line.style.cssText = 'border-top:1px dotted #2a4a7f;margin-top:2px;padding-top:2px';
+      var _segKey = function(sg) { return String(sg.text).replace(/\s+/g, ' ').trim() + '=' + (sg.entities || []).map(function(e) { return e.urn || e.msid; }).sort().join(','); };
+      var firstKeys = {};
+      if (vi > 0) (versions[0].segments || []).forEach(function(sg) { if (sg.entities && sg.entities.length) firstKeys[_segKey(sg)] = 1; });
+      (ver.segments || []).forEach(function(seg) {
+        if (seg.entities && seg.entities.length) {
+          var sp = document.createElement('span');
+          var t = seg.entities[0].type || '';
+          sp.textContent = seg.text;
+          sp.style.cssText = 'background:' + (_agentMarkupColors[t] || '#35507f') + ';color:#fff;border-radius:3px;padding:1px 4px;margin:0 1px';
+          sp.title = seg.entities.map(function(e) { return 'Name: ' + e.name + '\nMedScan ID: ' + e.msid + '\nURN: ' + (e.urn || '(none)') + (e.type ? '\nType: ' + e.type : ''); }).join('\n\n');
+          if (vi > 0 && !firstKeys[_segKey(seg)]) { sp.style.boxShadow = '0 0 0 2px #ffd54a'; sp.title = '(differs from the first version of this sentence)\n\n' + sp.title; }
+          if (seg.propagated) { sp.style.outline = '1px dashed #c8d0e8'; sp.title = '(marked because the same name was recognised elsewhere in the text)\n\n' + sp.title; }
+          line.appendChild(sp);
+        } else {
+          line.appendChild(document.createTextNode(seg.text));
+        }
+      });
+      if (versions.length > 1 && (ver.cartridges || []).length) {
+        var tag = document.createElement('span');
+        tag.textContent = ' [' + ver.cartridges.join(', ') + ']';
+        tag.style.cssText = 'font-size:10px;color:#6f7fb0;font-family:sans-serif';
+        line.appendChild(tag);
+      }
+      box.appendChild(line);
+    });
+  });
+  var hint = document.createElement('div');
+  hint.style.cssText = 'font-size:10px;color:#4a5580;margin-top:6px;font-family:sans-serif';
+  hint.textContent = 'Hover an entity to see its MedScan ID, URN and name. A dashed outline means the same name was recognised elsewhere in the text and is marked here too. Each sentence links its entities in the order they are mentioned (subject first).';
+  box.appendChild(hint);
+  bubble.appendChild(box);
+  container.appendChild(bubble);
+  container.scrollTop = container.scrollHeight;
+}
+
+function agentBuildGraphFromMarkup(box) {
+  var txt = box && box.getAttribute('data-markup');
+  if (!txt) return;
+  agentBuildGraph(txt);
 }
