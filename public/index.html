@@ -76,6 +76,7 @@
             <div class="settings-item" onclick="openDatabasesDialog();closeSettingsMenu()">Database</div>
             <div class="settings-item" id="settings-llm-item" onclick="openLLMSettings();closeSettingsMenu()">Agentic AI / LLM</div>
             <div class="settings-item" onclick="openMyPathwayCollectionSettings();closeSettingsMenu()">Pathway Collection</div>
+            <div class="settings-item" onclick="openMedscanSettings();closeSettingsMenu()">Medscan</div>
           </div>
         </div>
       </div>
@@ -383,6 +384,7 @@
       <div class="menu-dropdown">
         <div class="menu-item" onclick="openAgenticPanel('summarize');closeMenus()">Summarize</div>
         <div class="menu-item" onclick="openAgenticPanel('llm');closeMenus()">LLM</div>
+        <div class="menu-item" onclick="openAgenticPanel('buildgraph');closeMenus()">Text2graph</div>
         <div class="menu-item disabled" title="Coming soon">Curate</div>
         <div class="menu-item" onclick="openAgenticPanel('text2cypher');closeMenus()">Text2Cypher</div>
         <div class="menu-item disabled" title="Coming soon">AI help</div>
@@ -1042,6 +1044,9 @@
 <div id="context-menu" style="display:none">
   <div class="ctx-item" id="ctx-edit-hyperedge" onclick="openHyperEdgeFromContext()" style="display:none">✏️ Edit hyperedge relation</div>
   <div class="ctx-item" id="ctx-edit-props" onclick="openCurationFromContext()">✏️ Edit Properties</div>
+  <div class="ctx-item" id="ctx-sum-evidence" onclick="summarizeEvidenceFromContext()" style="display:none">📝 Summarize evidence</div>
+  <div class="ctx-item" id="ctx-sum-articles" onclick="summarizeRecentArticlesFromContext()" style="display:none">📰 Summarize 10 recent articles</div>
+  <div class="ctx-item" id="ctx-sum-methods" onclick="summarizeMethodsFromContext()" style="display:none">🔬 Summarize methods</div>
   <div class="ctx-item" id="ctx-clone" onclick="cloneNodeFromContext()" style="display:none">🔗 Clone node</div>
   <div class="ctx-separator" id="ctx-sep-clone" style="display:none"></div>
   <div class="ctx-item" id="ctx-unclone" onclick="removeCloneFromContext()" style="display:none">🗑️ Remove clone</div>
@@ -1122,6 +1127,28 @@
       <button class="btn-ghost" onclick="closeMyPathwayCollectionModal()">Cancel</button>
       <button class="btn-ghost" id="pwc-save-btn" onclick="saveMyPathwayCollectionDirectory()">Save Directory</button>
       <button class="btn-primary" id="pwc-index-btn" onclick="runMyPathwayIndex()">Index</button>
+    </div>
+  </div>
+</div>
+
+<!-- Medscan settings modal (personal to each user) -->
+<div id="medscan-modal" class="modal-backdrop" style="display:none">
+  <div class="modal-box" style="min-width:460px" onclick="event.stopPropagation()">
+    <h3>Medscan</h3>
+    <p style="font-size:11px;color:#7a8099;margin-bottom:10px">
+      The local Elsevier NLP (Medscan) installation that marks up the entities of the text in the Text2graph chat (<b>Find entities</b>). Personal to your account.
+    </p>
+    <div id="msc-error" class="error-msg" style="display:none"></div>
+    <div id="msc-success" class="success-msg" style="display:none"></div>
+    <label style="font-size:12px;color:#7a8099">Elsevier NLP License Key (-t)</label>
+    <input type="password" id="msc-license" placeholder="" autocomplete="new-password">
+    <label style="font-size:12px;color:#7a8099;margin-top:8px;display:block">Elsevier NLP Installation Directory (as seen by the server)</label>
+    <input type="text" id="msc-dir" placeholder="e.g. C:\NLPmanager\MEDSCAN" autocomplete="off" onchange="refreshMedscanCartridges()">
+    <label style="font-size:12px;color:#7a8099;margin-top:8px;display:block">Cartridges to mark up the text with (the markups of the ticked ones are compared)</label>
+    <div id="msc-cartridges" style="font-size:12px;color:#c8ccdc;display:grid;grid-template-columns:1fr 1fr;gap:2px 12px;margin-top:4px"></div>
+    <div class="modal-actions">
+      <button class="btn-ghost" onclick="closeMedscanSettings()">Cancel</button>
+      <button class="btn-primary" id="msc-save-btn" onclick="saveMedscanSettings()">Save</button>
     </div>
   </div>
 </div>
@@ -1567,6 +1594,7 @@
   <div id="agent-mode-tabs" style="display:flex;gap:4px;padding:8px 16px 0;background:#161929;border-bottom:1px solid #2a3050;flex-shrink:0">
     <div class="agent-mode-tab" data-mode="summarize" onclick="switchAgentMode('summarize')">Summarize</div>
     <div class="agent-mode-tab" data-mode="llm" onclick="switchAgentMode('llm')">LLM</div>
+    <div class="agent-mode-tab" data-mode="buildgraph" onclick="switchAgentMode('buildgraph')" title="Describe a pathway in text and get it as a graph">Text2graph</div>
     <div class="agent-mode-tab disabled" data-mode="curate" title="Coming soon">Curate</div>
     <div class="agent-mode-tab active" data-mode="text2cypher" onclick="switchAgentMode('text2cypher')">Text2Cypher</div>
     <div class="agent-mode-tab disabled" data-mode="help" title="Coming soon">AI help</div>
@@ -1594,6 +1622,7 @@
         <button onclick="agentSummarizeAll()" title="Summarize all relations in the graph" style="padding:3px 10px;background:transparent;border:1px solid #4f8ef7;border-radius:4px;color:#4f8ef7;font-size:11px;cursor:pointer">📋 Summarize all</button>
         <button id="agent-summarize-selected-btn" onclick="agentSummarizeSelected()" title="Summarize only selected nodes/relations" disabled style="padding:3px 10px;background:transparent;border:1px solid #3a3f55;border-radius:4px;color:#3a3f55;font-size:11px;cursor:not-allowed">✓ Summarize selected</button>
       </span>
+      <button id="agent-find-entities-btn" onclick="agentFindEntities()" title="Mark up the entities of the text with Medscan. Then click the marked-up text in the chat to build the graph from it" style="display:none;padding:3px 10px;background:transparent;border:1px solid #4f8ef7;border-radius:4px;color:#4f8ef7;font-size:11px;cursor:pointer">🔍 Find entities</button>
       <button onclick="agentClearChat()" style="padding:3px 10px;background:transparent;border:1px solid #2a3050;border-radius:4px;color:#5a6080;font-size:11px;cursor:pointer">Clear chat</button>
       <button onclick="agentSaveConversation()" title="Save this conversation to a local JSON file" style="padding:3px 10px;background:transparent;border:1px solid #2a3050;border-radius:4px;color:#5a6080;font-size:11px;cursor:pointer">💾 Save chat</button>
       <button onclick="agentTriggerLoadConversation()" title="Load a previously saved conversation from a local JSON file" style="padding:3px 10px;background:transparent;border:1px solid #2a3050;border-radius:4px;color:#5a6080;font-size:11px;cursor:pointer">📂 Load chat</button>
@@ -2247,6 +2276,7 @@
           <input type="checkbox" id="cr-include-relations" checked>
           Include relations
         </label>
+        <div id="cr-status" style="flex:1;font-size:12px;font-weight:600;color:#c8ccdc;padding:0 12px"></div>
         <div style="display:flex;gap:10px">
           <button class="btn-ghost" onclick="closeConnectivityReportModal()">Cancel</button>
           <button class="btn-ghost" onclick="_crCommitNewTab()">Open in another graph</button>
@@ -2270,11 +2300,11 @@
       </div>
       <div id="csr-summary" style="font-size:11px;color:#7a8099;margin:8px 0 6px"></div>
       <div id="csr-breakdown" style="font-size:12px;color:#c8ccdc;white-space:pre-line;margin-bottom:6px"></div>
-      <div id="csr-empty-msg" style="display:none;padding:14px;text-align:center;color:#7a8099;font-size:12px">No relations found between the selected nodes.</div>
+      <div id="csr-empty-msg" style="display:none;padding:14px;text-align:center;color:#ff5c5c;font-weight:600;font-size:13px">No relations found between the selected nodes.</div>
       <div class="modal-actions">
         <button class="btn-ghost" onclick="closeConnectSelectedResultModal()">Cancel</button>
-        <button class="btn-ghost" onclick="_csrCommitNewTab()">Open in another graph</button>
-        <button class="btn-primary" onclick="_csrCommit()">Add to current graph</button>
+        <button id="csr-newtab-btn" class="btn-ghost" onclick="_csrCommitNewTab()">Open in another graph</button>
+        <button id="csr-add-btn" class="btn-primary" onclick="_csrCommit()">Add to current graph</button>
       </div>
     </div>
   </div>
