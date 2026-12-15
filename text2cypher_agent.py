@@ -7,13 +7,22 @@ once at startup, passing in every shared/live dependency (Neo4j/Postgres helpers
 LLM callers, prompt-section builders, live server state, etc.) via a runtime
 dict, retrieved here through _runtime_().
 """
-import json
-import re
-import time
+from email.mime import message
+import json, re, time
 from typing import Any, Dict, List, Optional
-
 from fastapi import HTTPException
 from pydantic import BaseModel
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
+
+from ResnetGraph.ElsevierAPI.api.ResnetAPI.ResnetGraph import ResnetGraph, PSObject, PSRelation, OBJECT_TYPE, EFFECT
+from ResnetGraph.ElsevierAPI.api.ResnetAPI.NetworkxObjects import CHILDS
+from ResnetGraph.ElsevierAPI.api.EmbioPSG_API.PSnx2Neo4j import neo4j_nx
+from ResnetGraph.ElsevierAPI.api.MedscanAPI.medscan import MedScan
+
+from wordfreq import tokenize,top_n_list
+COMMON_ENGLISH_WORDS = set(top_n_list('en', 5000))
+COMMON_ENGLISH_WORDS.update(['pathway','biosynthesis','flux','metabolism','synthesis','substrate','intacellular','extracellular'])
 
 _RUNTIME: Dict[str, Any] = {}  # runtime dependencies are injected at startup
 
@@ -1680,9 +1689,114 @@ def _trim_history_to_budget(messages: List[Dict], system_prompt: str, max_tokens
     return kept, len(messages) - len(kept)
 
 
+_ID_PROPS = ('RelationID', 'RelationIDs', 'NodeID')   # always text in the graph JSON (public/lib/graph-format.js)
+
+def _json_props(obj: dict, skip: tuple = ()) -> dict:
+    """properties of a PSObject/PSRelation for the JSON of the App: scalars for single values, short lists otherwise"""
+    props = {}
+    for k, v in obj.items():
+        if k in skip or not isinstance(k, str):
+            continue
+        vals = v if isinstance(v, (list, tuple, set)) else [v]
+        vals = [x[:2000] if isinstance(x, str) else x for x in vals if isinstance(x, (str, int, float, bool)) and x == x]
+        vals = [str(x) if (k in _ID_PROPS and isinstance(x, int)) or (isinstance(x, int) and abs(x) > 9007199254740991) else x
+                for x in vals]
+        if not vals:
+            continue
+        props[k] = vals[0] if len(vals) == 1 else vals[:200]
+    return props
+
+
+def resnet_graph_to_json(graph: ResnetGraph) -> Dict[str, Any]:
+    """ResnetGraph -> {nodes:[{id,labels,properties}], edges:[{id,type,startNodeId,endNodeId,properties}]} (the graph format of the App)"""
+    nodes_out, edges_out, seen = [], [], set()
+    for node in graph._get_nodes():
+        uid = node.uid()
+        if uid in seen:
+            continue
+        seen.add(uid)
+        nodes_out.append({
+            'id': 'n' + str(uid),
+            'labels': [str(x) for x in node.get(OBJECT_TYPE, []) if isinstance(x, str)] or ['Unknown'],
+            'properties': _json_props(node, skip=(OBJECT_TYPE, CHILDS)),
+        })
+    for n1, n2, rel in graph.edges.data('relation'):
+        if rel is None:
+            continue
+        props = _json_props(rel, skip=('Nodes',))
+        try:
+            props[EFFECT] = rel.effect()
+        except Exception:
+            pass
+        edges_out.append({'id': 'e' + str(len(edges_out)), 'type': rel.objtype(),
+                          'startNodeId': 'n' + str(n1), 'endNodeId': 'n' + str(n2), 'properties': props})
+    return {'nodes': nodes_out, 'edges': edges_out}
+
+
+class MedscanMarkupRequest(BaseModel):
+    text: str
+    license: Optional[str] = None       # added by the Node proxy from the user's Settings -> Medscan
+    install_dir: Optional[str] = None
+    cartridges: Optional[List[str]] = None   # ticked in Settings -> Medscan (added by the Node proxy)
+
+
+class BuildGraphRequest(BaseModel):
+    message: str                         # the pathway text, or its Medscan markup (ID{ids=text}, one sentence per line)
+    db_credentials: Optional[Dict[str, Any]] = None
+    license: Optional[str] = None        # added by the Node proxy from the user's Settings -> Medscan
+    install_dir: Optional[str] = None
+    cartridges: Optional[List[str]] = None   # ticked in Settings -> Medscan (added by the Node proxy)
+
+
+_NEO4J_CACHE: Dict[str, Any] = {}
+
+def _neo4j_for(creds: Dict[str, Any]) -> neo4j_nx:
+    key = json.dumps(creds or {}, sort_keys=True, default=str)
+    api = _NEO4J_CACHE.get(key)
+    if api is None:
+        api = neo4j_nx(creds or {})
+        _NEO4J_CACHE.clear()          # one connection at a time
+        _NEO4J_CACHE[key] = api
+    return api
+
+
 def register_text2cypher_routes(app, runtime: Dict[str, Any]) -> None:
     _RUNTIME.clear()
     _RUNTIME.update(runtime)
+
+    @app.post("/medscan-markup")
+    def medscan_markup_route(req: MedscanMarkupRequest):
+        """Build graph chat, "Find entities": the entities of the text marked by Medscan (the pipeline up to conceptscan)"""
+        import medscan_markup
+        try:
+            out = medscan_markup.markup_text(req.text, req.license or '', req.install_dir or '', req.cartridges)
+        except medscan_markup.MedscanError as e:
+            from fastapi.responses import JSONResponse
+            return JSONResponse(status_code=400, content={'error': str(e)})
+        _runtime_('log').info("medscan-markup: %d sentences, %d entities", len(out['sentences']), out['entity_count'])
+        return out
+
+    @app.post("/build-graph")
+    def build_graph(req: BuildGraphRequest):
+        """Build Graph / Build graph from selection: pathway text -> parse_BuildGraph_message -> ResnetGraph -> graph JSON"""
+        text = (req.message or "").strip()
+        if not text:
+            raise HTTPException(status_code=400, detail="No text to build a graph from.")
+        if not req.db_credentials:
+            raise HTTPException(status_code=400, detail="Database credentials were not provided.")
+        import medscan_markup
+        from fastapi.responses import JSONResponse
+        t0 = time.time()
+        try:
+            if 'ID{' not in text:                      # plain text: Medscan marks the entities first
+                text = medscan_markup.markup_text(text, req.license or '', req.install_dir or '', req.cartridges)['markup']
+            objnames = medscan_markup.objnames_for(req.install_dir or '', req.cartridges)
+        except medscan_markup.MedscanError as e:
+            return JSONResponse(status_code=400, content={'error': str(e)})
+        graph = parse_BuildGraph_message(text, _neo4j_for(req.db_credentials), objnames)
+        out = resnet_graph_to_json(graph)
+        _runtime_('log').info("build-graph: %d nodes, %d relations in %.1f s", len(out['nodes']), len(out['edges']), time.time() - t0)
+        return out
 
     @app.post("/chat")
     def chat(req: ChatRequest):
@@ -2290,3 +2404,122 @@ def register_text2cypher_routes(app, runtime: Dict[str, Any]) -> None:
             "batch_update":     batch_update_action,
             "dropped_history_turns": dropped_history_turns,  # >0 if oldest turns were trimmed to fit context
         }
+
+
+def _strip_word_punct(word: str) -> str:
+  """removes sentence punctuation around a word; brackets only when unbalanced ("(OGT)" -> "OGT", "Ca(2+)" is kept)"""
+  w = word.strip('.,;:!?*"-+→←↑↓#')
+  for o, c in (('(', ')'), ('[', ']'), ('{', '}')):
+    if w.startswith(o) and c not in w:
+      w = w[1:]
+    if w.endswith(c) and o not in w:
+      w = w[:-1]
+  return w.strip('.,;:!?"')
+
+
+def parse_BuildGraph_message(message_markup:str, neo4j:neo4j_nx, objnames:dict[str,tuple[str,str]]=None, with_children:bool=True) -> ResnetGraph:
+  '''
+  Input:
+    message_markup - the pathway description marked up by Medscan (medscan_markup.markup_text()): one sentence per line,
+                     every entity is written as ID{MedScan ID(s)=words of the sentence}
+    objnames - {MedScan ID:(Name,URN)}, the ObjectNames of the Medscan installation (medscan_markup.objnames_for()).
+               The markup holds only the MedScan IDs, the name and the URN of an entity come from here
+    with_children - when no relation is found for a pair that has a FunctionalClass or Complex ("protein O-GlcNAc transferase"),
+               the pair is searched again with the members of that class (OGT, EOGT): the relations of a class are
+               usually written for its members. Set it to False to use the class nodes only.
+  Output:
+    ResnetGraph object representing the graph parsed from the message.
+  The nodes of a sentence are made from its markup, in the order the entities are mentioned (no database search for nodes):
+  PSObject with Name, URN, MedScan ID and the object type. Each sentence describes entities that must be linked by relation;
+  the sentence first mentions the subject entity followed by the object entity.
+  '''
+  import medscan_markup
+  objnames = objnames or {}
+  sentences = [s.strip() for s in re.split(r'\r?\n', message_markup or '') if s.strip()]
+  print(f'Processing build pathway message with {len(sentences)} sentences')
+
+  def sentence_nodes(sentence:str)->list[PSObject]:
+    """PSObjects of the entities of the sentence, in the order of their markup (an entity counts once per sentence)"""
+    nodes, seen = [], set()
+    for seg in medscan_markup.parse_markup(sentence, objnames):
+      for ent in seg.get('entities', []):
+        if not ent['urn']:
+          print(f'MedScan ID {ent["msid"]} ("{seg["text"]}") has no URN in the ObjectNames: skipped')
+          continue
+        if ent['urn'] in seen:
+          continue
+        seen.add(ent['urn'])
+        nodes.append(PSObject({'Name':[ent['name']], 'URN':[ent['urn']], 'MedScan ID':[ent['msid']],
+                               OBJECT_TYPE:[ent['type']] if ent['type'] else []}))
+    return nodes
+
+  def members(node:PSObject)->set[PSObject]:
+    """the members (ontology children) of a FunctionalClass or Complex; empty set for other nodes"""
+    if node.objtype() not in ('FunctionalClass', 'Complex'):
+      return set()
+    if CHILDS not in node:
+      neo4j.retrieve_childs(node, max_childs=50)
+    return {c for c in node.get(CHILDS, []) if c.urn()}
+
+  def ontology_links(parent:PSObject, member_urns:list[str])->ResnetGraph:
+    """is_a / part_of relations (member -> ... -> parent) that connect the members found in a relation with their class"""
+    if not member_urns:
+      return ResnetGraph()
+    cypher = '\n'.join([
+      "MATCH path = (child)-[:is_a|part_of*1..]->(parent {URN:$parent_urn})",
+      "WHERE child.URN IN $child_urns",
+      "UNWIND relationships(path) AS r",
+      "WITH DISTINCT r",
+      "RETURN startNode(r) AS Regulator, r AS Relation, endNode(r) AS Target"])
+    return neo4j.fetch_graph(cypher, {'parent_urn':parent.urn(), 'child_urns':member_urns, 'with_references':False},
+                             request_name=f'Ontology of {len(member_urns)} members of {parent.get_prop("Name")}')
+
+  def connect_pair(sources:set[PSObject], targets:set[PSObject])->ResnetGraph:
+    """relations from sources to targets; if there are none, relations between them in any direction"""
+    directed = neo4j.connect_objs(sources, targets, dir=True)
+    if directed:
+      return directed
+    undirected = neo4j.connect_objs(sources, targets, dir=False)
+    return undirected if undirected else ResnetGraph()
+
+  def connect_sentence(nodes:list[PSObject]):
+    sentenceG = ResnetGraph()
+    if len(nodes) > 1:
+      node_pairs = ((node1, node2) for i, node1 in enumerate(nodes)
+                    for node2 in nodes[i + 1:] if node1 != node2)
+      for source, target in node_pairs:
+        pairG = connect_pair({source}, {target})
+        how = ''
+        if not pairG and with_children:
+          src_members, tgt_members = members(source), members(target)
+          if src_members or tgt_members:
+            pairG = connect_pair(src_members or {source}, tgt_members or {target})
+            how = f' (via members: {ResnetGraph.names(list(src_members or [source]))} -> {ResnetGraph.names(list(tgt_members or [target]))})'
+            if pairG:                                          # members that took part in a relation are linked to their class by is_a / part_of
+              found_urns = {n.urn() for n in pairG._get_nodes()}
+              for cls, mbrs in ((source, src_members), (target, tgt_members)):
+                used = [m.urn() for m in mbrs if m.urn() in found_urns]
+                if used:
+                  pairG = pairG.compose(ontology_links(cls, used))
+        if pairG:
+          sentenceG = sentenceG.compose(pairG)
+        print(f'  {source.get_prop("Name")} [{source.urn()}] -> {target.get_prop("Name")} [{target.urn()}]: {pairG.number_of_edges()} relations{how}')
+    # entities of the sentence that have no relation to the others (or the only entity) are added without relations
+    sentenceG.add_psobjs({o for o in nodes})
+    return sentenceG
+
+  sentence_objects = []
+  for sentence in sentences:
+    nodes = sentence_nodes(sentence)
+    if nodes:
+      sentence_objects.append(nodes)
+      print(f'Processed sentence {sentence} with {len(nodes)} nodes: {ResnetGraph.names(nodes)}')
+
+  messageG = ResnetGraph()
+  with ThreadPoolExecutor(thread_name_prefix='message-graph',max_workers=1) as executor:
+    for sentenceG in executor.map(connect_sentence, sentence_objects):
+      if sentenceG:
+        messageG = messageG.compose(sentenceG)
+
+  print(f'Message graph has {len(messageG.nodes)} nodes and {len(messageG.edges)} edges')
+  return messageG
