@@ -4010,7 +4010,10 @@ async function _rkShowAsGraph(cell) {
     var short = cell.column.replace(/^RefCount to /i, '');
     document.getElementById('rk-results-modal').style.display = 'none';   // the results stay in memory: the button below brings them back
     _rkBackButton();
-    createNewTab((cell.name + ' \u00d7 ' + short).slice(0, 60));
+    // the tab name is the graph's title for the Summarize agent: it must say why the graph exists - the indication of the row
+    // and the entities the ranking was run for (not the column)
+    var inNames = (data.inputNames || []).join(', ');
+    createNewTab((cell.name + ' \u00d7 ' + (inNames || short)).slice(0, 80));
     mergeGraphData({ nodes: data.nodes, edges: data.edges });
     updateStats();
     applyStyle('effect');   // View -> Style -> By Effect
@@ -4026,6 +4029,14 @@ async function _rkShowAsGraph(cell) {
         // GeneticVariants and partners that no column concept connects to are of no use: View -> Remove unconnected nodes
         // (after the similar relations are loaded: they can connect nodes that were alone before)
         removeUnconnectedNodes(true);
+        // the tab name lists only the input entities that are still in the graph (variants without a link to the cell were just removed)
+        var kept = {};
+        cy.nodes().forEach(function(n) { kept[String(n.data('label') || n.data('Name') || '').toLowerCase()] = 1; });
+        var stillIn = (data.inputNames || []).filter(function(x) { return kept[String(x).toLowerCase()]; });
+        if (stillIn.length) {
+          graphTab.name = (cell.name + ' \u00d7 ' + stillIn.join(', ')).slice(0, 80);
+          renderTabBar();
+        }
         applyStyle('effect');
         applyLayout('concentric');
       })
@@ -5451,6 +5462,35 @@ function _mergeInlineAndDbRefs(inlineRefs, dbRefs) {
   return order.map(function(k) { return byKey.get(k); });
 }
 
+// ── One relation = one edge ─────────────────────────────────────────────────
+// An edge with the same RelationID as an edge already on the canvas is the same relation, not a second one: it is NOT added.
+// The only thing it can bring is references from a file (RNEF / pasted edges carry them in properties.references): those are
+// merged into the edge that is already there (one edge, the references of both).
+function _edgeByRelId() {
+  var map = {};
+  if (!cy) return map;
+  cy.edges().forEach(function(ce) {
+    var ids = ce.data('relIds') || [];
+    if (!ids.length && ce.data('relId')) ids = [ce.data('relId')];
+    ids.forEach(function(id) { if (id != null && !map[String(id)]) map[String(id)] = ce.id(); });
+  });
+  return map;
+}
+function _mergeFileRefsIntoEdge(edgeId, fileRefs) {
+  if (!Array.isArray(fileRefs) || !fileRefs.length) return false;
+  var ge = graphData.edges.find(function(x) { return String(x.id) === String(edgeId); });
+  var ce = cy.getElementById(String(edgeId));
+  if (!ge || !ce.length) return false;
+  ge.properties = ge.properties || {};
+  var merged = _mergeInlineAndDbRefs(Array.isArray(ge.properties.references) ? ge.properties.references : [], fileRefs);
+  ge.properties.references = merged;
+  // the file's references can overlap with the references counted from the database: the count never goes below either
+  var n = Math.max(Number(ce.data('numRefs')) || 0, calcRefCount(merged));
+  ce.data('numRefs', n);
+  ce.data('thickness', getEdgeThickness(n));
+  return true;
+}
+
 function getEdgeThickness(numRefs) {
   var n = Number(numRefs) || 0;
   if (n <= 0) return 2;
@@ -5579,6 +5619,7 @@ function mergeGraphData(newData) {
 
   // ── Step 3: collect existing IDs for dedup ───────────────────────────────
   var existingEdgeIds = new Set();
+  var edgeByRelId = _edgeByRelId();   // RelationID -> id of the edge on the canvas
   graphData.edges.forEach(function(e) { existingEdgeIds.add(String(e.id)); });
 
   // ── Step 4: add new nodes ────────────────────────────────────────────────
@@ -5646,7 +5687,27 @@ function mergeGraphData(newData) {
       }
       return;
     }
+    // same RelationID as an edge already on the canvas = the same relation: no second edge; references from a file are merged into it
+    var _rids = _computeRelIds(e.properties || {});
+    var _dupId = null;
+    for (var _ri = 0; _ri < _rids.length && !_dupId; _ri++) _dupId = edgeByRelId[_rids[_ri]] || null;
+    if (_dupId && String(_dupId).indexOf('__paste__') >= 0 && !(e.properties && Array.isArray(e.properties.references) && e.properties.references.length)) {
+      // the edge on the canvas is a pasted copy and this is the database edge of the same relation: the database edge replaces it
+      // (it has the real id) and takes over the references of the copy
+      var _pg = graphData.edges.find(function(x) { return String(x.id) === String(_dupId); });
+      var _pRefs = _pg && _pg.properties && Array.isArray(_pg.properties.references) ? _pg.properties.references : [];
+      if (_pRefs.length) { e = Object.assign({}, e, { properties: Object.assign({}, e.properties, { references: _pRefs.slice() }) }); }
+      cy.getElementById(String(_dupId)).remove();
+      graphData.edges = graphData.edges.filter(function(x) { return String(x.id) !== String(_dupId); });
+      Object.keys(edgeByRelId).forEach(function(k) { if (edgeByRelId[k] === _dupId) delete edgeByRelId[k]; });
+      _dupId = null;
+    }
+    if (_dupId) {
+      _mergeFileRefsIntoEdge(_dupId, e.properties && e.properties.references);
+      return;
+    }
     existingEdgeIds.add(eid);
+    _rids.forEach(function(id) { edgeByRelId[id] = eid; });
 
     var srcCyId = neo4jToCy[String(e.startNodeId)];
     var tgtCyId = neo4jToCy[String(e.endNodeId)];
@@ -14196,8 +14257,7 @@ async function findOntologyChildren() {
 
     _expandPending     = { nodes: newNodes, edges: newEdges };
     _expandDescription = 'Find ontology children for ' + nodeParams.map(function(p) { return p.name || p.urn; }).join(', ');
-    document.getElementById('expand-confirm-msg').textContent = summary;
-    document.getElementById('expand-confirm-modal').style.display = 'flex';
+    _expandConfirmShow(summary);
 
   } catch(err) {
     setProgressMsg(null);
@@ -14277,8 +14337,7 @@ async function findDrugs(relTypes, effect) {
 
     _expandPending     = { nodes: newNodes, edges: newEdges };
     _expandDescription = 'Find drugs upstream of ' + nodeParams.map(function(p) { return p.name || p.urn; }).join(', ') + ' (filter: ' + filterLabel + ')';
-    document.getElementById('expand-confirm-msg').textContent = summary;
-    document.getElementById('expand-confirm-modal').style.display = 'flex';
+    _expandConfirmShow(summary);
 
   } catch(err) {
     setProgressMsg(null);
@@ -14953,8 +15012,7 @@ async function runExploreConfigQuery() {
 
       _expandPending     = { nodes: newNodes, edges: newEdges };
       _expandDescription = 'Shortest path between ' + ctx.summaryText + ' within ' + maxLength + ' hop(s), filter: ' + filterLabel;
-      document.getElementById('expand-confirm-msg').textContent = spSummary;
-      document.getElementById('expand-confirm-modal').style.display = 'flex';
+      _expandConfirmShow(spSummary);
     } catch (err) {
       setProgressMsg(null);
       alert('Shortest path query failed: ' + (err.message || err));
@@ -15083,8 +15141,7 @@ async function findOntologyParents(maxDepth) {
 
     _expandPending     = { nodes: newNodes, edges: newEdges };
     _expandDescription = 'Find ontology parents' + depthLabel + ' of ' + nodeParams.map(function(p) { return p.name || p.urn; }).join(', ');
-    document.getElementById('expand-confirm-msg').textContent = summary;
-    document.getElementById('expand-confirm-modal').style.display = 'flex';
+    _expandConfirmShow(summary);
 
   } catch(err) {
     setProgressMsg(null);
@@ -17734,8 +17791,7 @@ async function _doExpand(mode, targetLabels, urns) {
 
     // Store pending data and show confirmation
     _expandPending = { nodes: newNodes, edges: newEdges };
-    document.getElementById('expand-confirm-msg').textContent = lines.join('\n');
-    document.getElementById('expand-confirm-modal').style.display = 'flex';
+    _expandConfirmShow(lines.join('\n'));
 
   } catch(err) {
     setProgressMsg(null);
@@ -17749,6 +17805,13 @@ function _expandCancel() {
   document.getElementById('expand-confirm-modal').style.display = 'none';
 }
 
+// Confirmation dialog of the Explore / Ontology actions: the action's own summary + how many of the found relations are already in the graph
+function _expandConfirmShow(summary) {
+  var st = (_expandPending && _expandPending.edges && _expandPending.edges.length) ? '\n' + _csrStatusText(_expandPending.edges, true) : '';
+  document.getElementById('expand-confirm-msg').textContent = summary + st;
+  document.getElementById('expand-confirm-modal').style.display = 'flex';
+}
+
 function _expandCommit() {
   document.getElementById('expand-confirm-modal').style.display = 'none';
   if (!_expandPending) return;
@@ -17758,7 +17821,9 @@ function _expandCommit() {
   _expandDescription = null;
 
   pushUndo();  // snapshot BEFORE merge so Undo restores pre-expand state
+  var _expMsg = (pending.edges && pending.edges.length) ? _csrStatusText(pending.edges, false) : '';   // counted BEFORE the merge
   var result = mergeGraphData(pending);
+  if (_expMsg) { setProgressMsg(_expMsg); setTimeout(function() { setProgressMsg(null); }, 10000); }
   console.log('[expand] added ' + result.addedNodes + ' nodes, ' + result.addedEdges + ' edges');
 
   updateStats();
@@ -17825,13 +17890,14 @@ function openConnectSelectedResultDialog(options) {
     breakdownEl.innerHTML = '<div style="margin-bottom:4px">Found ' + edges.length + ' relation' + (edges.length === 1 ? '' : 's')
       + ' by type \u2014 tick the relation types to add:</div>'
       + typesSorted.map(function(t) {
-          return '<label style="display:flex;align-items:center;gap:6px;padding:1px 0;margin:0;cursor:pointer"><input type="checkbox" class="csr-type-cb" data-type="' + escHtml(t) + '" checked style="display:inline-block;flex:none;width:auto;margin:0"> '
+          return '<label style="display:flex;align-items:center;gap:6px;padding:1px 0;margin:0;cursor:pointer"><input type="checkbox" class="csr-type-cb" data-type="' + escHtml(t) + '" checked onchange="_csrUpdateStatus()" style="display:inline-block;flex:none;width:auto;margin:0"> '
             + escHtml(t) + ': ' + typeCounts[t] + '</label>';
         }).join('')
       + (typesSorted.length > 1
           ? '<div style="margin-top:4px"><a href="#" onclick="_csrTypesAll(true);return false" style="margin-right:8px;color:#6ab4ff">all</a>'
             + '<a href="#" onclick="_csrTypesAll(false);return false" style="color:#6ab4ff">none</a></div>'
-          : '');
+          : '')
+      + '<div id="csr-status" style="margin-top:8px;font-weight:600"></div>';
     breakdownEl.style.display = 'block';
     emptyMsg.style.display = 'none';
   } else {
@@ -17839,6 +17905,10 @@ function openConnectSelectedResultDialog(options) {
     breakdownEl.style.display = 'none';
     emptyMsg.style.display = 'block';
   }
+  ['csr-add-btn', 'csr-newtab-btn'].forEach(function(id) {
+    var b = document.getElementById(id);
+    if (b) { b.disabled = !edges.length; b.style.opacity = edges.length ? '' : '0.4'; b.style.cursor = edges.length ? '' : 'not-allowed'; }
+  });
 
   // Nodes are included too (even though this action adds no NEW entities)
   // so "Open in another graph" has something to anchor the edges to in a
@@ -17848,6 +17918,35 @@ function openConnectSelectedResultDialog(options) {
   // Store description for AI tab naming when the user commits.
   _csrDescription = options.description || ('Connect Selected Nodes: ' + (options.summary || ''));
   document.getElementById('connect-selected-result-modal').style.display = 'flex';
+  _csrUpdateStatus();
+}
+
+// How many of the relations that would be added are already in the current graph (same edge id or same RelationID)
+function _csrSplitExisting(edges) {
+  var byRel = _edgeByRelId();
+  var ids = new Set(graphData.edges.map(function(x) { return String(x.id); }));
+  var existing = 0, seen = new Set();
+  edges = (edges || []).filter(function(e) { var k = String(e.id); if (seen.has(k)) return false; seen.add(k); return true; });
+  edges.forEach(function(e) {
+    var dup = ids.has(String(e.id)) || _computeRelIds(e.properties || {}).some(function(r) { return byRel[r]; });
+    if (dup) existing++;
+  });
+  return { existing: existing, added: edges.length - existing };
+}
+function _csrStatusText(edges, future) {
+  var c = _csrSplitExisting(edges);
+  return c.existing + ' relation' + (c.existing === 1 ? '' : 's') + ' already exist' + (c.existing === 1 ? 's' : '') + ' in the graph. '
+    + c.added + ' new relation' + (c.added === 1 ? '' : 's') + (future ? ' will be added to the graph.' : ' were added to the graph.');
+}
+function _csrUpdateStatus() {
+  var el = document.getElementById('csr-status');
+  if (!el || !_csrPending) return;
+  var on = new Set();
+  document.querySelectorAll('.csr-type-cb').forEach(function(cb) { if (cb.checked) on.add(cb.getAttribute('data-type')); });
+  var edges = _csrPending.edges.filter(function(e) { return on.has(e.type || 'Unknown'); });
+  el.textContent = _csrStatusText(edges, true);
+  var add = document.getElementById('csr-add-btn');
+  if (add) add.title = _csrSplitExisting(edges).added ? '' : 'All these relations are already in the current graph';
 }
 
 var _csrDescription = '';  // description for AI tab naming
@@ -17855,6 +17954,7 @@ var _csrTabTitle = 'Connect Selected';
 
 function _csrTypesAll(on) {
   document.querySelectorAll('.csr-type-cb').forEach(function(cb) { cb.checked = on; });
+  _csrUpdateStatus();
 }
 // _csrPending narrowed to the relation types ticked in the dialog (all of them = unchanged): their edges and the
 // nodes those edges connect. Returns null (after telling the user) when nothing is ticked.
@@ -17884,9 +17984,11 @@ function _csrCommit() {
   _csrPending     = null;
   _csrDescription = '';
 
+  var _csrMsg = _csrStatusText(pending.edges, false);   // counted BEFORE the merge: afterwards everything is "existing"
   var result = mergeGraphData(pending);
   console.log('[connectSelected] added ' + result.addedNodes + ' nodes, ' + result.addedEdges + ' edges');
   updateStats();
+  if (pending.edges.length) { setProgressMsg(_csrMsg); setTimeout(function() { setProgressMsg(null); }, 10000); }
   if (desc && result.addedEdges + result.addedNodes > 0 && _tabHasDefaultName(activeTabIdx)) {
     _nameTabFromExplore(desc, tabs[activeTabIdx].id, activeTabIdx);
   }
@@ -18282,6 +18384,7 @@ function openConnectivityReport(options) {
   var crMaster = document.getElementById('cr-select-all');
   if (crMaster) crMaster.checked = true;
   document.getElementById('connectivity-report-modal').style.display = 'flex';
+  setTimeout(_crUpdateStatus, 0);
 }
 // No longer takes/checks an event — this modal deliberately has no
 // backdrop-click-to-close (see the comment on connectivity-report-modal in
@@ -18448,6 +18551,18 @@ function _crBuildPending() {
   });
   return { nodes: nodes, edges: edges };
 }
+
+// "M relations already exist in the graph. N new relations will be added" for the rows ticked in the report
+function _crUpdateStatus() {
+  var el = document.getElementById('cr-status');
+  var modal = document.getElementById('connectivity-report-modal');
+  if (!el || !modal || modal.style.display === 'none') return;
+  if (!_crSelectedGroups().length) { el.textContent = ''; return; }
+  var pending = _crBuildPending();
+  el.textContent = (pending && pending.edges.length) ? _csrStatusText(pending.edges, true) : '';
+}
+document.addEventListener('change', function(e) { if (e.target && e.target.closest && e.target.closest('#connectivity-report-modal')) setTimeout(_crUpdateStatus, 0); });
+document.addEventListener('click', function(e) { if (e.target && e.target.closest && e.target.closest('#connectivity-report-modal')) setTimeout(_crUpdateStatus, 0); });
 
 function _crCommit() {
   var pending = _crBuildPending();
@@ -19031,6 +19146,53 @@ async function dbFetchPgSchemas() {
 // ─── My Pathway Collection settings dialog (every role — personal directory,
 // like My Neo4j / My Postgres) ────────────────────────────────────────────
 var _pathwayIndexPollTimer = null;
+
+// ── Settings -> Medscan (personal: license key and installation directory of the local Elsevier NLP) ──
+async function openMedscanSettings() {
+  var errEl = document.getElementById('msc-error'), okEl = document.getElementById('msc-success');
+  errEl.style.display = 'none'; okEl.style.display = 'none';
+  document.getElementById('msc-license').value = '';
+  try {
+    var s = await api('/api/settings/my-medscan', null, 'GET');
+    document.getElementById('msc-dir').value = s.installDir || '';
+    document.getElementById('msc-license').value = s.license || '';
+    _mscRenderCartridges(s.available || [], s.cartridges || ['Standard']);
+  } catch (e) { /* show the empty form */ }
+  document.getElementById('medscan-modal').style.display = 'flex';
+}
+function _mscRenderCartridges(available, checked) {
+  var box = document.getElementById('msc-cartridges');
+  if (!box) return;
+  box.innerHTML = available.length ? available.map(function(c) {
+    return '<label style="display:flex;align-items:center;gap:6px;margin:0;cursor:pointer"><input type="checkbox" class="msc-cart-cb" value="' + escHtml(c) + '"'
+      + (checked.indexOf(c) >= 0 ? ' checked' : '') + ' style="display:inline-block;width:auto;margin:0"> ' + escHtml(c) + '</label>';
+  }).join('') : '<span style="color:#7a8099">(enter the installation directory to see its cartridges)</span>';
+}
+async function refreshMedscanCartridges() {
+  var kept = Array.prototype.map.call(document.querySelectorAll('#msc-cartridges .msc-cart-cb:checked'), function(c) { return c.value; });
+  try {
+    var r = await api('/api/settings/my-medscan-cartridges?dir=' + encodeURIComponent(document.getElementById('msc-dir').value.trim()), null, 'GET');
+    _mscRenderCartridges(r.available || [], kept.length ? kept : ['Standard']);
+  } catch (e) { /* keep the list */ }
+}
+function closeMedscanSettings() { document.getElementById('medscan-modal').style.display = 'none'; }
+async function saveMedscanSettings() {
+  var errEl = document.getElementById('msc-error'), okEl = document.getElementById('msc-success');
+  errEl.style.display = 'none'; okEl.style.display = 'none';
+  var btn = document.getElementById('msc-save-btn');
+  btn.disabled = true;
+  try {
+    await api('/api/settings/my-medscan', { installDir: document.getElementById('msc-dir').value.trim(), license: document.getElementById('msc-license').value.trim(),
+      cartridges: Array.prototype.map.call(document.querySelectorAll('#msc-cartridges .msc-cart-cb:checked'), function(c) { return c.value; }) }, 'POST');
+    okEl.textContent = 'Medscan settings saved.';
+    okEl.style.display = 'block';
+  } catch (err) {
+    errEl.textContent = err.message;
+    errEl.style.display = 'block';
+  } finally {
+    btn.disabled = false;
+  }
+}
 
 async function openMyPathwayCollectionSettings() {
   var errEl = document.getElementById('pwc-error');
@@ -20984,6 +21146,12 @@ function showContextMenu(x, y, type, id, elementId, displayName, properties, rel
   // "Edit Properties" — shown for non-HyperEdge targets
   var editPropsEl = document.getElementById('ctx-edit-props');
   if (editPropsEl) editPropsEl.style.display = isHyperEdgeNode ? 'none' : '';
+
+  // relation-only commands, next to "Edit Properties"
+  ['ctx-sum-evidence', 'ctx-sum-articles', 'ctx-sum-methods'].forEach(function(id) {
+    var el = document.getElementById(id);
+    if (el) el.style.display = (type === 'edge' && !isHyperEdgeNode) ? '' : 'none';
+  });
 
   var cloneEl   = document.getElementById('ctx-clone');
   var sepEl     = document.getElementById('ctx-sep-clone');
@@ -22969,6 +23137,7 @@ function pasteClipboard() {
   //   Primary:   RelationID from Neo4j
   //   Fallback:  (source, target, type, effect, mechanism) — same direction
   var existingEdgeKeys = new Set();
+  var _pasteEdgeByRelId = _edgeByRelId();
   cy.edges().forEach(function(cyEdge) {
     var relId = cyEdge.data('relId') || cyEdge.data('RelationID');
     if (relId) existingEdgeKeys.add('rid:' + String(relId));
@@ -22989,6 +23158,9 @@ function pasteClipboard() {
       || (e.raw && e.raw.properties && e.raw.properties.RelationID)
       || null;
     if (relId && existingEdgeKeys.has('rid:' + String(relId))) {
+      // the same relation is already here: it is not pasted again, only its references from the file are merged into it
+      var _pEid = _pasteEdgeByRelId[String(relId)];
+      if (_pEid) _mergeFileRefsIntoEdge(_pEid, e.raw && e.raw.properties && e.raw.properties.references);
       skippedEdges++;
       return;
     }
