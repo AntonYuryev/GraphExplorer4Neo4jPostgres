@@ -335,7 +335,7 @@ class SummarizeRequest(BaseModel):
             tokens = tokenize(name)
             other_context_tokens.update(tokens)
 
-        # collecting anatomical annotations from curated pathways
+        # collecting anatomical annotations from pathway annotation if exists (mostly needed for curated pathways)
         for prop, vals in self._ResnetGraph_.items():
           if prop in ANATOMICAL_CONCEPTS_NEO4J or prop == 'Organ System':
             print('Adding annotations from curated pathway:', prop, vals)
@@ -351,16 +351,17 @@ class SummarizeRequest(BaseModel):
         
         new_tokens = other_context_tokens - anatomy_names # all tokens from other context that are not already in the graph's anatomy nodes
         try:
-            new_anatomy = self.neo4j.find_nodes_by_names(list(new_tokens), objtypes=list(ANATOMICAL_CONCEPTS_NEO4J), with_connectivity=False) if self.neo4j else []
-            expanded_anatomy = set(anatomy_nodes) | set(new_anatomy)
-            if self.neo4j:
-                self.neo4j._load_children_(expanded_anatomy)
-                self.neo4j._load_children_(other_context)
+          names2anatomy = self.neo4j.find_nodes_by_names(list(new_tokens), objtypes=list(ANATOMICAL_CONCEPTS_NEO4J), with_connectivity=False) if self.neo4j else []
+          new_anatomy = set([n for ns in names2anatomy.values() for n in ns])
+          my_anatomy = set(anatomy_nodes) | set(new_anatomy)
+          if self.neo4j:
+            self.neo4j._load_children_(my_anatomy)
+            self.neo4j._load_children_(other_context)
         except Exception as _neo4j_err:
-            print(f'[summarize_agent] Neo4j unavailable during _default_context_ — continuing without expanded anatomy/context: {_neo4j_err}')
-            new_anatomy = []
+          print(f'[summarize_agent] Neo4j unavailable during _default_context_ — continuing without expanded anatomy/context: {_neo4j_err}')
+          my_anatomy = set(anatomy_nodes)
 
-        self.default_anatomy = list(set(anatomy_nodes) | set(new_anatomy))
+        self.default_anatomy = list(my_anatomy)
         self.default_context = list(other_context)
 
         for node in graph_nodes:
