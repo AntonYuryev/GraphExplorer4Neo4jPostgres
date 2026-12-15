@@ -72,7 +72,8 @@ def check_targets(APIconfig: dict, names: list) -> dict:
     from ResnetGraph.ElsevierAPI.api.ResnetAPI.NetworkxObjects import PROTEIN_TYPES
     names = clean_targets(names)
     neo4j = neo4j_nx(APIconfig)
-    nodes = neo4j.find_nodes_by_names(names, PROTEIN_TYPES)
+    names2nodes = neo4j.find_nodes_by_names(names, PROTEIN_TYPES)
+    nodes = [n for ns in names2nodes.values() for n in ns]
     known = set()
     for node in nodes:
         for prop in ('Name', 'Alias'):
