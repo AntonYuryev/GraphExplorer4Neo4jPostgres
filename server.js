@@ -4965,7 +4965,19 @@ async function _doFetchSchemaForConn(driver, database) {
       s2.run('CALL db.relationshipTypes()'),
     ]);
     const labels   = labelsResult.records.map(r => r.get('label'));
-    const relTypes = relTypesResult.records.map(r => r.get('relationshipType'));
+    // db.relationshipTypes() also lists types that no longer have any relationship (kept in the token store after their
+    // relationships were deleted): keep only the types with at least one relationship
+    const allRelTypes = relTypesResult.records.map(r => r.get('relationshipType'));
+    const used = await Promise.all(allRelTypes.map(async (t) => {
+      const s = driver.session({ database });
+      try {
+        const r = await s.run('MATCH ()-[r:`' + String(t).replace(/`/g, '``') + '`]->() RETURN 1 AS x LIMIT 1');
+        return r.records.length > 0;
+      } catch (_) { return true; }   // cannot check: keep the type
+      finally { await s.close(); }
+    }));
+    const relTypes = allRelTypes.filter((_, i) => used[i]);
+    if (relTypes.length < allRelTypes.length) console.log(`Schema [${database}]: ignored ${allRelTypes.length - relTypes.length} relation type(s) without relationships: ${allRelTypes.filter((_, i) => !used[i]).join(', ')}`);
 
     // Relationship-only property keys — schema metadata first (no data scan), fallback to sampling
     let propKeys = [];
@@ -7001,6 +7013,107 @@ app.get('/api/curate/progress', dbLimiter, authMiddleware, (req, res) => {
              stopping: job.cancelRequested && job.running, startedAt: job.startedAt,
              serverNow: Date.now(), finishedAt: job.finishedAt || null, totalMs: job.totalMs || null,
              current: job.current, detail: job.detail, steps: job.steps,
+             messages: job.messages.slice(since - job.base), next: job.base + job.messages.length });
+});
+
+// ─── Database → Node citation count ─────────────────────────────────────────
+// Admin only (writes node attributes to Postgres). The relation-type list comes from the cached database schema
+// (same cache as Database -> Reload schema), without the ontological relations. The work is done by
+// neo4j_nx.node_citation_count() through node_citation_runner.py, started like curation_runner.py.
+const NODE_CITATION_RUNNER = path.join(__dirname, 'node_citation_runner.py');
+const NODE_CITATION_SKIP = new Set(['is_a', 'part_of', 'derivative_of']);
+const _userNodeCitationJobs = new Map();   // username -> job
+
+app.get('/api/node-citation/reltypes', dbLimiter, authMiddleware, async (req, res) => {
+  if (req.user.role !== 'admin') return res.status(403).json({ error: 'Admin only' });
+  try {
+    const schema = await _fetchSchemaForConn(req.neo4j.driver, req.neo4j.database, req.neo4j.url);
+    if (!schema) return res.status(503).json({ error: 'Schema not available yet' });
+    const relTypes = (schema.relTypes || []).filter(t => !NODE_CITATION_SKIP.has(String(t).toLowerCase()));
+    res.json({ relTypes });
+  } catch (e) { res.status(500).json({ error: safeError(e) }); }
+});
+
+app.post('/api/node-citation/start', dbLimiter, authMiddleware, async (req, res) => {
+  if (req.user.role !== 'admin') return res.status(403).json({ error: 'Admin only' });
+  const username = req.user.username;
+  const existing = _userNodeCitationJobs.get(username);
+  if (existing && existing.running) return res.status(409).json({ error: 'A node citation count run is already in progress for your account.' });
+  if (!req.neo4j || !req.neo4j.driver) return res.status(400).json({ error: 'Neo4j connection is not configured.' });
+  try {
+    const schema = await _fetchSchemaForConn(req.neo4j.driver, req.neo4j.database, req.neo4j.url);
+    const known = new Set((schema && schema.relTypes) || []);
+    const asked = Array.isArray((req.body || {}).relTypes) ? req.body.relTypes.map(String) : [];
+    // only types that are in the schema and not ontological: the name is also used in Cypher by the runner
+    const relTypes = asked.filter(t => known.has(t) && !NODE_CITATION_SKIP.has(t.toLowerCase()));
+    if (!relTypes.length) return res.status(400).json({ error: 'Select at least one relation type.' });
+    const apiConfig = _buildImportApiConfig(username);
+
+    const job = { running: true, done: false, error: null, stopped: false, cancelRequested: false, startedAt: Date.now(),
+                  detail: '', relTypes, messages: [], base: 0, child: null };
+    _userNodeCitationJobs.set(username, job);
+    _pushCurateMsg(job, `Node citation count for ${relTypes.length} relation type(s): ${relTypes.join(', ')}`);
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nodecitjob-'));
+    const jobFile = path.join(tmpDir, 'job.json');
+    fs.writeFileSync(jobFile, JSON.stringify({ APIconfig: apiConfig, relTypes }), { mode: 0o600 });
+    const cleanup = () => { try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (e) {} };
+    const child = spawn(PYTHON_CMD, ['-u', NODE_CITATION_RUNNER, jobFile],
+      { cwd: __dirname, env: Object.assign({}, process.env, { PYTHONUNBUFFERED: '1', PYTHONIOENCODING: 'utf-8' }) });
+    job.child = child;
+    const feeder = () => {
+      let buf = '';
+      const emit = (line) => {
+        if (!line.trim()) return;
+        _pushCurateMsg(job, line);
+        job.detail = line.replace(/\x1b\[[0-9;]*[A-Za-z]/g, '').trim();
+      };
+      return (chunk) => {
+        buf += chunk.toString('utf8');
+        let m;
+        while ((m = /\r\n|\n|\r/.exec(buf))) { emit(buf.slice(0, m.index)); buf = buf.slice(m.index + m[0].length); }
+        if (buf.length > 4000) { emit(buf); buf = ''; }
+      };
+    };
+    child.stdout.on('data', feeder());
+    child.stderr.on('data', feeder());
+    const finish = () => { job.running = false; job.done = true; job.child = null; job.finishedAt = Date.now(); job.totalMs = job.finishedAt - job.startedAt; };
+    child.on('error', (err) => { cleanup(); job.error = 'Could not start Python (' + PYTHON_CMD + '): ' + err.message; finish(); });
+    child.on('close', (code) => {
+      cleanup();
+      if (job.cancelRequested) { job.stopped = true; _pushCurateMsg(job, '\x1b[93mStopped by the user.\x1b[0m'); }
+      else if (code !== 0) job.error = 'Node citation count exited with code ' + code + ' — see the messages above.';
+      finish();
+    });
+    res.json({ started: true });
+  } catch (e) {
+    console.error('[node-citation] start failed:', e.message);
+    res.status(500).json({ error: safeError(e) });
+  }
+});
+
+app.post('/api/node-citation/stop', dbLimiter, authMiddleware, (req, res) => {
+  if (req.user.role !== 'admin') return res.status(403).json({ error: 'Admin only' });
+  const job = _userNodeCitationJobs.get(req.user.username);
+  if (!job || !job.running || !job.child) return res.status(409).json({ error: 'No node citation count run is in progress.' });
+  job.cancelRequested = true;
+  const pid = job.child.pid;
+  if (process.platform === 'win32') execFile('taskkill', ['/pid', String(pid), '/T', '/F'], () => {});
+  else { try { process.kill(pid, 'SIGTERM'); } catch (e) {} }
+  res.json({ stopping: true });
+});
+
+app.get('/api/node-citation/progress', dbLimiter, authMiddleware, (req, res) => {
+  if (req.user.role !== 'admin') return res.status(403).json({ error: 'Admin only' });
+  const job = _userNodeCitationJobs.get(req.user.username);
+  if (!job) return res.json({ running: false, done: false, noJob: true });
+  const since = Math.max(parseInt(req.query.since, 10) || 0, job.base);
+  // same login-keepalive as Curate / RNEF import: a long run must not lose its live view when the token ages
+  if (job.running && req.user.exp && req.user.exp - Math.floor(Date.now() / 1000) < 6 * 3600) {
+    res.set('X-Auth-Token', jwt.sign({ username: req.user.username, role: req.user.role }, JWT_SECRET, { expiresIn: '12h', algorithm: 'HS256' }));
+  }
+  res.json({ running: job.running, done: job.done, error: job.error, stopped: job.stopped, startedAt: job.startedAt,
+             serverNow: Date.now(), totalMs: job.totalMs || null, detail: job.detail, relTypes: job.relTypes,
              messages: job.messages.slice(since - job.base), next: job.base + job.messages.length });
 });
 
