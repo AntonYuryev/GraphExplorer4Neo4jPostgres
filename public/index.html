@@ -352,6 +352,7 @@
         <div class="menu-item" id="mi-import-rnef" style="display:none" onclick="openImportRnefDialog();closeMenus()">Import RNEF</div>
         <div class="menu-item" id="mi-curate" style="display:none" onclick="openCurateDialog();closeMenus()">Curate</div>
         <div class="menu-item" id="mi-refcount" style="display:none" onclick="openCurateDialog('refcount');closeMenus()">Update relations</div>
+        <div class="menu-item" id="mi-node-citation" style="display:none" onclick="openNodeCitationDialog();closeMenus()" title="Count the references of each node's relations, by relation type, and store the number with the node in Postgres">Node citation count</div>
         <div class="menu-separator"></div>
         <!-- Enabled while nodes or relations are selected in the graph view (user / admin only) — see updateDeleteDbMenu() -->
         <div class="menu-item disabled" id="mi-delete-db" title="Select nodes or relations in the graph first" onclick="deleteSelectedFromDatabase();closeMenus()">Delete selected from database</div>
@@ -709,6 +710,31 @@
         <button class="btn-ghost" id="cur-stop-btn" style="display:none;color:#e05560;border-color:#e05560" onclick="stopCurate()">■ Stop</button>
         <button class="btn-ghost" onclick="closeCurateDialog()">Close</button>
         <button class="btn-primary" id="cur-run-btn" onclick="runCurate()" disabled>Run curation</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Node citation count modal (admin only — writes node attributes to Postgres) -->
+  <div id="node-citation-modal" class="modal-backdrop" style="display:none">
+    <div class="modal-box" style="width:720px;max-width:96vw" onclick="event.stopPropagation()">
+      <h3>Database → Node citation count</h3>
+      <p style="font-size:11px;color:#7a8099;margin-bottom:8px">
+        For each ticked relation type, counts the distinct references of every node's relations of that type and stores the number with the node in Postgres
+        (<code>Citation count (&lt;relation type&gt;)</code>). Only nodes that have at least one relation of the type are updated. Ontological relations (is_a, part_of, derivative_of) are not listed.
+      </p>
+      <div id="nc-error" class="error-msg" style="display:none"></div>
+      <div style="display:flex;gap:8px;align-items:center;margin-bottom:6px;font-size:12px">
+        <button type="button" class="btn-ghost" id="nc-all-btn" onclick="_ncSelectAll(true)">Select all</button>
+        <button type="button" class="btn-ghost" id="nc-none-btn" onclick="_ncSelectAll(false)">Select none</button>
+        <span id="nc-count" style="color:#7a8099"></span>
+      </div>
+      <div id="nc-types" style="max-height:300px;overflow:auto;border:1px solid #2d3147;border-radius:6px;padding:6px 8px;background:#0d1020;font-size:12px;columns:2"></div>
+      <div id="nc-status" style="display:none;margin-top:8px;font-size:12px;color:#c0c4d4"></div>
+      <pre id="nc-messages" style="display:none;margin:8px 0 0;height:180px;overflow:auto;background:#0d1020;border:1px solid #2d3147;border-radius:6px;padding:8px 10px;font-size:11px;line-height:1.4;white-space:pre-wrap;color:#c8cde4"></pre>
+      <div class="modal-actions" style="margin-top:12px">
+        <button class="btn-ghost" id="nc-stop-btn" style="display:none;color:#e05560;border-color:#e05560" onclick="stopNodeCitation()">■ Stop</button>
+        <button class="btn-ghost" onclick="closeNodeCitationDialog()">Close</button>
+        <button class="btn-primary" id="nc-run-btn" onclick="runNodeCitation()" disabled>Run</button>
       </div>
     </div>
   </div>
