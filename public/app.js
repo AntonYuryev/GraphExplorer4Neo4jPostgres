@@ -622,6 +622,15 @@ const DEFAULT_NODE_COLUMNS = [
 // ─── Init ─────────────────────────────────────────────────────────────────────
 window.addEventListener('DOMContentLoaded', function() {
   var saved = sessionStorage.getItem('authToken');
+  // A tab restored by the browser (restart, update, "reopen closed tab") brings back its old sessionStorage, including a login token
+  // that may have expired days ago. Showing the app with it meant the FIRST request (e.g. File -> Load subgraph) failed with 401 and
+  // signed the user out mid-work. An expired token is dropped here so the login screen shows at once.
+  if (saved) {
+    try {
+      var _p = JSON.parse(atob(saved.split('.')[1].replace(/-/g, '+').replace(/_/g, '/')));
+      if (_p.exp && _p.exp * 1000 <= Date.now() + 60000) { sessionStorage.clear(); saved = null; }
+    } catch (e) { sessionStorage.clear(); saved = null; }   // not a readable token
+  }
   if (saved) {
     authToken = saved;
     currentUser = sessionStorage.getItem('currentUser');
@@ -630,7 +639,7 @@ window.addEventListener('DOMContentLoaded', function() {
   }
   // Hide autocomplete dropdown when textarea loses focus
   document.addEventListener('focusout', function(e) {
-    if (e.target && (e.target.id === 'cypher-input' || e.target.id === 'sankey-cypher')) {
+    if (e.target && (e.target.id === 'cypher-input' || e.target.id === 'sankey-cypher' || e.target.id === 'c2s-cypher')) {
       // Small delay so mousedown on suggestion fires first
       setTimeout(_acHide, 150);
     }
@@ -784,6 +793,7 @@ function showApp() {
     document.getElementById('mi-curate').style.display = '';
     document.getElementById('mi-refcount').style.display = '';
     document.getElementById('mi-node-citation').style.display = '';
+    var _c2sMi = document.getElementById('mi-cypher2sql'); if (_c2sMi) _c2sMi.style.display = '';
   }
   // Initialise Agentic AI (show button, load LLM config)
   window._currentUser = { name: currentUser, role: currentRole };
@@ -864,6 +874,23 @@ function _startKeepAlive() {
 }
 function _stopKeepAlive() { if (_keepAliveTimer) { clearInterval(_keepAliveTimer); _keepAliveTimer = null; } }
 
+// Editing the graph sends no requests, and a timer alone is not reliable (throttled background tab, sleeping laptop), so the
+// login is also renewed from real activity: a click/key/wheel at most once every 10 min, and as soon as the tab is visible
+// again. A renewal that fails with 401 logs out (api() does that) - but only when the token is really dead.
+var _lastKeepAlive = Date.now();
+function _touchKeepAlive(force) {
+  if (!authToken) return;
+  var now = Date.now();
+  if (!force && now - _lastKeepAlive < 10 * 60 * 1000) return;
+  _lastKeepAlive = now;
+  api('/api/auth/keepalive', null, 'GET').catch(function () { /* 401 already handled in api() */ });
+}
+['mousedown', 'keydown', 'wheel', 'touchstart'].forEach(function (ev) {
+  document.addEventListener(ev, function () { _touchKeepAlive(false); }, { passive: true, capture: true });
+});
+document.addEventListener('visibilitychange', function () { if (!document.hidden) _touchKeepAlive(true); });
+window.addEventListener('focus', function () { _touchKeepAlive(true); });
+
 // If the login ends (expiry) while the Postgres SQL Query dialog is open, it is reopened with its query and results as soon as
 // the SAME user signs in again; the results stay in the page (only hidden), nothing has to be re-run.
 var _sqlRestoreUser = null;
@@ -933,13 +960,23 @@ async function api(path, body, methodOrAuth) {
   if (auth && authToken) opts.headers['Authorization'] = 'Bearer ' + authToken;
   if (body !== null && body !== undefined) opts.body = JSON.stringify(body);
 
+  opts.cache = 'no-store';
   var res = await fetch(path, opts);
   // The server hands back a renewed token while a long-running job (Import RNEF) is polled,
   // so a login that would expire mid-import keeps working.
   var _renewed = res.headers.get('X-Auth-Token');
-  if (_renewed && auth) { authToken = _renewed; try { sessionStorage.setItem('authToken', _renewed); } catch (e) {} }
+  // Only ever swap in a token that lasts LONGER than the current one (a stale/cached header must not downgrade the login).
+  var _jwtExp = function (t) { try { return JSON.parse(atob(t.split('.')[1].replace(/-/g, '+').replace(/_/g, '/'))).exp || 0; } catch (e) { return 0; } };
+  if (_renewed && auth && _jwtExp(_renewed) > _jwtExp(authToken || '')) { authToken = _renewed; try { sessionStorage.setItem('authToken', _renewed); } catch (e) {} }
   var data = await res.json().catch(function() { return {}; });
   if (res.status === 401) {
+    // diagnostic: which token did this request carry, and is it the one the page holds now?
+    try {
+      var _sent = opts.headers['Authorization'] ? opts.headers['Authorization'].slice(7) : '';
+      var _exp = function (t) { try { return new Date(JSON.parse(atob(t.split('.')[1].replace(/-/g, '+').replace(/_/g, '/'))).exp * 1000).toISOString(); } catch (e) { return 'unreadable'; } };
+      console.warn('[auth] 401 for ' + method + ' ' + path + ' | sent token expires: ' + (_sent ? _exp(_sent) : 'NO TOKEN') +
+        ' | authToken now: ' + (authToken ? _exp(authToken) : 'null') + ' | sessionStorage: ' + (sessionStorage.getItem('authToken') ? _exp(sessionStorage.getItem('authToken')) : 'none'));
+    } catch (e) {}
     // Token expired or invalid — log out and return to login screen automatically.
     logout();
     throw new Error('Session expired. Please log in again.');
@@ -6427,6 +6464,7 @@ async function quickNodeSearch() {
 
 
 function renderGraph(data, savedPositions) {
+  try { _hubifyByRelId(data); } catch (e) { console.warn('[hubify] skipped:', e); }   // multi-participant relations -> one hub node
   graphData = data;
   refsCache = {};
   medScanMap = {};
@@ -16151,12 +16189,23 @@ function rcUpdateMenuState(selNodes, selEdges) {
   if (item) {
     if (currentRole !== 'user' && currentRole !== 'admin') {
       item.style.display = 'none';
+      var _heHide = document.getElementById('me-create-hyperedge'); if (_heHide) _heHide.style.display = 'none';
     } else {
       item.style.display = '';
-      var enabled = selNodes >= 2 || (selEdges === 1 && selNodes === 0);
+      // entities = selected nodes without clones and without synthetic hyperedge hub nodes
+      var _ents = cy ? cy.nodes(':selected').not('[?isClone]').filter(function (n) { return n.data('NodeType') !== 'HyperEdge' && n.data('nodeType') !== 'HyperEdge'; }).length : selNodes;
+      var enabled = _ents === 2;                        // Create/Edit Binary Relation: exactly two entities
       item.style.color         = enabled ? '' : '#3a4060';
       item.style.pointerEvents = enabled ? '' : 'none';
       item.style.cursor        = enabled ? '' : 'default';
+      var heItem = document.getElementById('me-create-hyperedge');   // Create/Edit Hyperedge Relation: three or more entities
+      if (heItem) {
+        var heOn = _ents >= 3;
+        heItem.style.display = '';
+        heItem.style.color         = heOn ? '' : '#3a4060';
+        heItem.style.pointerEvents = heOn ? '' : 'none';
+        heItem.style.cursor        = heOn ? '' : 'default';
+      }
     }
   }
 
@@ -16207,10 +16256,179 @@ function rcUpdateMenuState(selNodes, selEdges) {
 }
 
 // ── Dialog open ───────────────────────────────────────────────────────────────
+// ── HyperEdge hub nodes for relations stored as several relationships with ONE RelationID ───────────────────────────────
+// In Neo4j a relation with several regulators and/or several targets is one relationship per regulator/target pair, all carrying the
+// same RelationID. Cytoscape only has binary edges, so (as for RNEF pathways) such a relation is drawn as a synthetic hub node:
+// regulator -> hub -> target, every edge carrying the relation type and RelationID.
+function _hyperHubParts(relType, relId, regIds, tgtIds, props) {
+  var hubId = 'he_' + relId;
+  var hubProps = { NodeType: 'HyperEdge', Name: relType, URN: 'he:' + relId, RelationID: relId };
+  ['Effect', 'Mechanism', 'ControlType'].forEach(function (k) { if (props && props[k] != null && props[k] !== '') hubProps[k] = props[k]; });
+  var hub = { id: hubId, elementId: hubId, labels: ['HyperEdge'], properties: hubProps };
+  var edges = [], n = 0;
+  var base = Object.assign({}, props || {}, { RelationID: relId, directed: true });
+  regIds.forEach(function (r) {
+    var id = hubId + '__s' + (n++);
+    edges.push({ id: id, elementId: id, type: relType, startNodeId: r, endNodeId: hubId, properties: Object.assign({}, base) });
+  });
+  tgtIds.forEach(function (t) {
+    var id = hubId + '__p' + (n++);
+    edges.push({ id: id, elementId: id, type: relType, startNodeId: hubId, endNodeId: t, properties: Object.assign({}, base) });
+  });
+  return { hub: hub, edges: edges };
+}
+
+// Replaces, in the data of a graph about to be drawn, every group of plain edges that form a full regulator x target product
+// under one RelationID (and has more than 2 participants) by a hub node with its edges. Changes data in place.
+function _hubifyByRelId(data) {
+  if (!data || !Array.isArray(data.nodes) || !Array.isArray(data.edges)) return data;
+  var hubIds = new Set();
+  data.nodes.forEach(function (n) { if (n.labels && n.labels[0] === 'HyperEdge') hubIds.add(String(n.id)); });
+  var groups = Object.create(null);
+  data.edges.forEach(function (e) {
+    if (!e || hubIds.has(String(e.startNodeId)) || hubIds.has(String(e.endNodeId))) return;
+    var p = e.properties || {};
+    if (p.directed === false || _isUndirected(e.type, p)) return;
+    var ids = _computeRelIds(p);
+    if (ids.length !== 1) return;
+    (groups[e.type + '|' + ids[0]] = groups[e.type + '|' + ids[0]] || []).push(e);
+  });
+  var drop = new Set(), newNodes = [], newEdges = [];
+  Object.keys(groups).forEach(function (k) {
+    var g = groups[k];
+    if (g.length < 2) return;
+    var regs = [], tgts = [], pairs = new Set();
+    g.forEach(function (e) {
+      var s = String(e.startNodeId), t = String(e.endNodeId);
+      if (regs.indexOf(s) < 0) regs.push(s);
+      if (tgts.indexOf(t) < 0) tgts.push(t);
+      pairs.add(s + '>' + t);
+    });
+    if (regs.length + tgts.length < 3) return;                      // a plain binary relation
+    if (g.length !== pairs.size || pairs.size !== regs.length * tgts.length) return;   // not a full regulator x target product
+    if (regs.some(function (r) { return tgts.indexOf(r) >= 0; })) return;              // a node on both sides
+    var relId = _computeRelIds(g[0].properties)[0];
+    var parts = _hyperHubParts(g[0].type, relId, regs, tgts, g[0].properties);
+    g.forEach(function (e) { drop.add(String(e.id)); });
+    newNodes.push(parts.hub);
+    parts.edges.forEach(function (e) { newEdges.push(e); });
+  });
+  if (drop.size) {
+    data.edges = data.edges.filter(function (e) { return !drop.has(String(e.id)); }).concat(newEdges);
+    data.nodes = data.nodes.concat(newNodes);
+  }
+  return data;
+}
+
+// Live graph: swap the plain edges of this relation for its hub node (used right after the relation is saved)
+function _showHyperedgeHub(relType, relId, regs, tgts, props) {
+  if (!cy) return;
+  pushUndo();
+  relId = String(relId);
+  var hubId = 'he_' + relId;
+  var regIds = regs.map(function (n) { return String(n.cyId); }), tgtIds = tgts.map(function (n) { return String(n.cyId); });
+  // plain edges of this relation, and an older hub of it, are replaced
+  var oldIds = new Set();
+  graphData.edges.forEach(function (e) {
+    if (e.type === relType && _computeRelIds(e.properties || {}).indexOf(relId) >= 0) oldIds.add(String(e.id));
+  });
+  oldIds.forEach(function (id) { cy.getElementById(id).remove(); });
+  graphData.edges = graphData.edges.filter(function (e) { return !oldIds.has(String(e.id)); });
+  var oldHub = cy.getElementById(hubId);
+  if (oldHub.length) { oldHub.remove(); graphData.nodes = graphData.nodes.filter(function (n) { return String(n.id) !== hubId; }); }
+
+  var parts = _hyperHubParts(relType, relId, regIds, tgtIds, props);
+  var pos = { x: 0, y: 0 }, cnt = 0;
+  regIds.concat(tgtIds).forEach(function (id) {
+    var c = cy.getElementById(id);
+    if (c.length) { pos.x += c.position('x'); pos.y += c.position('y'); cnt++; }
+  });
+  if (cnt) { pos.x /= cnt; pos.y /= cnt; }
+  graphData.nodes.push(parts.hub);
+  cy.add({ group: 'nodes', data: _buildCyNodeData(parts.hub), position: pos });
+  parts.edges.forEach(function (e) {
+    graphData.edges.push(e);
+    cy.add({ group: 'edges', data: _buildCyEdgeData(e, String(e.startNodeId), String(e.endNodeId)) });
+  });
+  updateStats();
+}
+
+// -- "Use references from selected relations to support the new relation" -----------------
+// When relations are selected together with the nodes, Edit -> Create/Edit Binary/HyperEdge Relation offers a check box
+// (checked by default) that copies every reference of the selected relations to the relation being created.
+var _ccSrcEdgeIds = { rc: [], rcp: [] };
+
+function _ccSetupCopyRefs(prefix, edgeIds) {
+  _ccSrcEdgeIds[prefix] = edgeIds || [];
+  var row = document.getElementById(prefix + '-copyrefs-row');
+  var cb  = document.getElementById(prefix + '-copyrefs');
+  if (!row || !cb) return;
+  row.style.display = _ccSrcEdgeIds[prefix].length ? 'flex' : 'none';
+  cb.checked = true;
+  var lbl = document.getElementById(prefix + '-copyrefs-n');
+  if (lbl) lbl.textContent = '(' + _ccSrcEdgeIds[prefix].length + ' selected relation' + (_ccSrcEdgeIds[prefix].length === 1 ? '' : 's') + ')';
+}
+
+// All references of the selected relations (database + those embedded in the loaded file), without the keys that tie a row
+// to the old relation, so the server writes each as a NEW row under the new RelationID. Duplicates are dropped.
+async function _ccCollectRefs(prefix) {
+  var cb = document.getElementById(prefix + '-copyrefs');
+  if (!cb || !cb.checked || !_ccSrcEdgeIds[prefix].length || !cy) return [];
+  var idList = [], inline = [];
+  _ccSrcEdgeIds[prefix].forEach(function (eid) {
+    var e = cy.getElementById(eid);
+    if (!e || !e.length) return;
+    var ids = _relIds(e.data('relIds') && e.data('relIds').length ? e.data('relIds') : e.data('relId'));
+    ids.forEach(function (i) { i = String(i); if (idList.indexOf(i) < 0) idList.push(i); });
+    inline = inline.concat(_inlineReferencesForEdge(e));
+  });
+  var dbRefs = [];
+  if (idList.length) {
+    var res = await api('/api/references/batch', { relationIds: idList, scopusColumns: [] });
+    idList.forEach(function (id) { dbRefs = dbRefs.concat(res[id] || []); });
+  }
+  return _mergeInlineAndDbRefs(inline, dbRefs).map(function (r) {
+    var c = {};
+    Object.keys(r).forEach(function (k) {
+      if (k.charAt(0) === '_' || k === 'unique_id' || k === 'unique_ref' || k === 'id') return;
+      c[k] = r[k];
+    });
+    c._new = true;
+    return c;
+  });
+}
+
+// refs already in the list (same DOI/PMID + sentence) are not added twice
+function _ccAddCopied(refsToSend, copied) {
+  var have = {};
+  refsToSend.forEach(function (r) { have[JSON.stringify([r.doi, r.pmid, r.pii, r.embase, r.pui, r.title, r.msrc])] = 1; });
+  copied.forEach(function (r) {
+    var k = JSON.stringify([r.doi, r.pmid, r.pii, r.embase, r.pui, r.title, r.msrc]);
+    if (!have[k]) { have[k] = 1; refsToSend.push(r); }
+  });
+  return refsToSend;
+}
+
+// Edit -> Create/Edit Binary Relation (exactly two entities selected)
+function openBinaryRelationDialog() {
+  if (!cy || (currentRole !== 'user' && currentRole !== 'admin')) return;
+  var sel = cy.nodes(':selected').not('[?isClone]').filter(function (n) { return n.data('NodeType') !== 'HyperEdge' && n.data('nodeType') !== 'HyperEdge'; });
+  if (sel.length !== 2) { showAlignHint('Select exactly two entities to create a binary relation.'); return; }
+  openPairRelationDialog();
+}
+
+// Edit -> Create/Edit Hyperedge Relation (three or more entities selected)
+function openHyperEdgeRelationDialog() {
+  if (!cy || (currentRole !== 'user' && currentRole !== 'admin')) return;
+  var sel = cy.nodes(':selected').not('[?isClone]').filter(function (n) { return n.data('NodeType') !== 'HyperEdge' && n.data('nodeType') !== 'HyperEdge'; });
+  if (sel.length < 3) { showAlignHint('Select three or more entities to create a hyperedge relation.'); return; }
+  openRelationCurationDialog();
+}
+
 async function openRelationCurationDialog() {
   if (!cy || (currentRole !== 'user' && currentRole !== 'admin')) return;
 
-  var selNodes = cy.nodes(':selected').not('[?isClone]');
+  var selNodes = cy.nodes(':selected').not('[?isClone]').filter(function (n) { return n.data('NodeType') !== 'HyperEdge' && n.data('nodeType') !== 'HyperEdge'; });
   var selEdges = cy.edges(':selected');
 
   // Exactly 2 nodes → dedicated pair dialog (ignore any selected edges)
@@ -16218,12 +16436,13 @@ async function openRelationCurationDialog() {
     openPairRelationDialog();
     return;
   }
+  var _ccEdgeIds = selNodes.length >= 2 ? selEdges.map(function (e) { return e.id(); }) : [];
 
   // Reset dialog state
   Object.assign(_rc, {
     mode: 'create', nodes: [], props: [], existingEdge: null,
     refs: [], refIdx: 0, refsVisible: false, refsLoaded: false,
-    currentRelId: null, nondirectional: false, _pid: 0
+    currentRelId: null, nondirectional: false, _pid: 0, _savedDirs: null
   });
 
   if (selEdges.length === 1 && selNodes.length === 0) {
@@ -16277,6 +16496,8 @@ async function openRelationCurationDialog() {
 
   document.getElementById('rc-title').textContent =
     _rc.mode === 'edit' ? 'Edit HyperEdge Relation' : 'Create/Edit HyperEdge Relation';
+  var _heNote = document.getElementById('rc-he-note');
+  if (_heNote) _heNote.style.display = _rc.mode === 'create' ? '' : 'none';
 
   // Show dialog immediately with whatever schema is already cached
   rcRenderNodes();
@@ -16285,6 +16506,7 @@ async function openRelationCurationDialog() {
   rcRenderProps();
   rcHideRefsPanel();
   rcUpdateNondirectionalBtn();
+  _ccSetupCopyRefs('rc', _ccEdgeIds);
   document.getElementById('rel-curation-modal').style.display = 'flex';
 
   // Load schema caches in background and refresh dropdowns when done
@@ -16316,9 +16538,19 @@ function closeRelationCurationDialog() {
   if (ndBtn) ndBtn.style.display = '';
 }
 
+// "Make nondirectional" really changes the nodes: every node goes to "none" (the dialog's way of saying the node has no direction,
+// and what the RelationID is calculated from). The directions the user had set are remembered, so "Make directional" brings them back.
 function rcToggleNondirectional() {
   _rc.nondirectional = !_rc.nondirectional;
+  if (_rc.nondirectional) {
+    _rc._savedDirs = _rc.nodes.map(function (n) { return n.direction; });
+    _rc.nodes.forEach(function (n) { n.direction = '\u2212'; });
+  } else if (_rc._savedDirs && _rc._savedDirs.length === _rc.nodes.length) {
+    _rc.nodes.forEach(function (n, i) { n.direction = _rc._savedDirs[i]; });
+  }
+  rcRenderNodes();
   rcUpdateNondirectionalBtn();
+  rcScheduleRelIdCalc();
 }
 
 function rcUpdateNondirectionalBtn() {
@@ -16364,6 +16596,12 @@ function rcRenderNodes() {
 
 function rcSetDirection(sel) {
   _rc.nodes[parseInt(sel.getAttribute('data-idx'))].direction = sel.value;
+  // choosing outbound/inbound for a node while the relation is nondirectional makes it directional again
+  if (_rc.nondirectional && sel.value !== '\u2212') {
+    _rc.nondirectional = false;
+    _rc._savedDirs = null;
+    rcUpdateNondirectionalBtn();
+  }
   rcScheduleRelIdCalc();
 }
 
@@ -16884,14 +17122,27 @@ async function rcSaveToDatabase() {
   var sourceNode = null, targetNode = null;
   for (var i = 0; i < _rc.nodes.length; i++) {
     var n = _rc.nodes[i];
-    if (n.direction === '→' && !sourceNode) sourceNode = n;
-    if (n.direction === '←' && !targetNode) targetNode = n;
+    // nondirectional: all nodes show "none"; the stored start/end are the directions the user had before pressing the button
+    var _dir = (_rc.nondirectional && _rc._savedDirs && n.direction === '\u2212') ? _rc._savedDirs[i] : n.direction;
+    if (_dir === '→' && !sourceNode) sourceNode = n;
+    if (_dir === '←' && !targetNode) targetNode = n;
+  }
+  if (_rc.nondirectional && (!sourceNode || !targetNode) && _rc.nodes.length >= 2) {   // never set a direction: first two nodes
+    sourceNode = sourceNode || _rc.nodes.filter(function (x) { return x !== targetNode; })[0];
+    targetNode = targetNode || _rc.nodes.filter(function (x) { return x !== sourceNode; })[0];
   }
   if (!sourceNode) { alert('Please set one node as source (→).'); return; }
   if (!targetNode) { alert('Please set one node as target (←).'); return; }
   if (!sourceNode.nodeId || !targetNode.nodeId) {
     alert('Source or target node is missing a NodeID. Cannot write to database.');
     return;
+  }
+
+  // A node left at "none" in a directional relation is not part of what is written: say so instead of dropping it silently.
+  if (_rc.mode === 'create' && !_rc.nondirectional) {
+    var _left = _rc.nodes.filter(function (n) { return n.direction === '\u2212'; });
+    if (_left.length && !confirm('These nodes are set to "none" and will NOT be saved in the relation:\n\n  ' +
+        _left.map(function (n) { return n.label; }).join('\n  ') + '\n\nSet them to outbound or inbound to include them. Save without them?')) return;
   }
 
   // Ensure fresh RelationID
@@ -16922,6 +17173,11 @@ async function rcSaveToDatabase() {
     // Include non-empty new refs and all edited existing refs
     return Object.keys(r).some(function(k) { return !k.startsWith('_') && r[k]; });
   });
+
+  if (_rc.mode === 'create') {
+    try { setProgressMsg('\u23F3 Reading references of the selected relations\u2026'); _ccAddCopied(refsToSend, await _ccCollectRefs('rc')); setProgressMsg(null); }
+    catch (e) { setProgressMsg(null); if (!confirm('The references of the selected relations could not be read (' + (e.message || e) + '). Save the relation without them?')) return; }
+  }
 
   // Editing a relation whose RelationID changes (the ID is calculated from its properties/direction) creates a NEW relation
   // and leaves the old one in the database: ask whether to delete it. The default answer is No.
@@ -16969,6 +17225,26 @@ async function rcSaveToDatabase() {
           properties:  savedProps
         }]
       });
+      // HyperEdge: every outbound (→) node is a regulator and every inbound (←) node a target; the database stores one relationship
+      // per regulator/target pair, all with the SAME RelationID (the app draws them as one hub). The first pair was saved above (with
+      // the references); the others are written here, and the references (already stored under this RelationID) are not sent again.
+      if (!_rc.nondirectional) {
+        var _regs = _rc.nodes.filter(function (n) { return n.direction === '\u2192' && n.nodeId; });
+        var _tgts = _rc.nodes.filter(function (n) { return n.direction === '\u2190' && n.nodeId; });
+        var _extra = [];
+        _regs.forEach(function (r) { _tgts.forEach(function (t) { if (!(r === sourceNode && t === targetNode)) _extra.push([r, t]); }); });
+        for (var _pi = 0; _pi < _extra.length; _pi++) {
+          setProgressMsg('\u23F3 Saving relation ' + (_pi + 2) + ' of ' + (_extra.length + 1) + '\u2026');
+          var _res2 = await api('/api/curation/write-relation', {
+            sourceNode: { nodeId: _extra[_pi][0].nodeId, nodeLabel: _extra[_pi][0].nodeType },
+            targetNode: { nodeId: _extra[_pi][1].nodeId, nodeLabel: _extra[_pi][1].nodeType },
+            relationType: relType, properties: props, relationId: _rc.currentRelId, isNew: true, references: []
+          });
+          setProgressMsg(null);
+        }
+        // draw the relation as ONE hub node (participants -> hub -> targets) instead of separate edges
+        if (_regs.length + _tgts.length > 2) _showHyperedgeHub(relType, _rc.currentRelId, _regs, _tgts, savedProps);
+      }
     } else {
       // Existing edge — look it up by RelationID and update in-memory data directly.
       // (mergeGraphData ID-matching fails when the existing edge uses an integer ID
@@ -23136,6 +23412,15 @@ function copySelection() {
   var selNodes = cy.nodes(':selected');
   var selEdges = cy.edges(':selected');
   if (selNodes.length === 0 && selEdges.length === 0) return;
+  // A hyperedge is one relation: copying its hub node, or any edge of it, takes the whole hub (hub + every edge + every participant).
+  var _isHub = function (n) { return n.data('NodeType') === 'HyperEdge' || n.data('nodeType') === 'HyperEdge'; };
+  var _hubs = cy.collection();
+  selNodes.forEach(function (n) { if (_isHub(n)) _hubs = _hubs.union(n); });
+  selEdges.forEach(function (e) { if (_isHub(e.source())) _hubs = _hubs.union(e.source()); if (_isHub(e.target())) _hubs = _hubs.union(e.target()); });
+  if (_hubs.length) {
+    selEdges = selEdges.union(_hubs.connectedEdges());
+    selNodes = selNodes.union(_hubs).union(_hubs.neighborhood('node'));
+  }
   // Also update the URN-based selection clipboard for cross-tab "Select from clipboard"
   copySelectionToClipboard();
 
@@ -23270,15 +23555,19 @@ function pasteClipboard() {
     existingEdgeKeys.add('struct:' + src + '|' + tgt + '|' + type + '|' + eff + '|' + mech);
   });
 
+  var _hubSrcIds = new Set();
+  graphClipboard.nodes.forEach(function (n) { if (n.data.NodeType === 'HyperEdge' || n.data.nodeType === 'HyperEdge') _hubSrcIds.add(String(n.data.id)); });
+
   graphClipboard.edges.forEach(function(e) {
     var newSrc = idMap[e.data.source] || e.data.source;
     var newTgt = idMap[e.data.target] || e.data.target;
+    var _hubEdge = _hubSrcIds.has(String(e.data.source)) || _hubSrcIds.has(String(e.data.target));
 
     // Check RelationID identity
     var relId = e.data.relId
       || (e.raw && e.raw.properties && e.raw.properties.RelationID)
       || null;
-    if (relId && existingEdgeKeys.has('rid:' + String(relId))) {
+    if (relId && !_hubEdge && existingEdgeKeys.has('rid:' + String(relId))) {
       // the same relation is already here: it is not pasted again, only its references from the file are merged into it
       var _pEid = _pasteEdgeByRelId[String(relId)];
       if (_pEid) _mergeFileRefsIntoEdge(_pEid, e.raw && e.raw.properties && e.raw.properties.references);
@@ -23298,7 +23587,7 @@ function pasteClipboard() {
     }
 
     // Register this edge so subsequent clipboard edges don't duplicate each other
-    if (relId) existingEdgeKeys.add('rid:' + String(relId));
+    if (relId && !_hubEdge) existingEdgeKeys.add('rid:' + String(relId));   // all edges of a hub share one RelationID: they are told apart by their endpoints
     existingEdgeKeys.add(structKey);
 
     var newEid = e.data.id + '__paste__' + Date.now() + Math.random().toString(36).slice(2, 6);
@@ -27040,4 +27329,302 @@ async function agentVocabAdd() {
     document.getElementById('vocab-new-label').value = '';
     await agentVocabRefresh();
   } catch(e) { alert('Failed: ' + e.message); }
+}
+
+// ── Visible feedback while a relation is being saved ─────────────────────────────────────────────────────────────────────
+// The progress text lives in the page header, which the dialog covers, so a slow save (reading the references of the selected
+// relations, then writing to Neo4j/Postgres) looked like "nothing happens". The Add button itself now shows the state, and a
+// second click while it runs is ignored.
+(function () {
+  function wrap(fnName, btnSel) {
+    var orig = window[fnName];
+    if (typeof orig !== 'function') return;
+    var running = false;
+    window[fnName] = async function () {
+      if (running) return;
+      running = true;
+      var btn = document.querySelector(btnSel), txt = btn ? btn.textContent : '';
+      if (btn) { btn.disabled = true; btn.textContent = 'Saving…'; btn.style.opacity = '.7'; }
+      try { return await orig.apply(this, arguments); }
+      finally { running = false; if (btn) { btn.disabled = false; btn.textContent = txt; btn.style.opacity = ''; } }
+    };
+  }
+  wrap('rcSaveToDatabase', '#rel-curation-modal button[onclick="rcSaveToDatabase()"]');
+  wrap('rcPairSaveToDatabase', '#rc-pair-modal button[onclick="rcPairSaveToDatabase()"]');
+})();
+
+
+// ── Database -> Cypher2SQL (admin) ───────────────────────────────────────────────────────────────────────────────────────
+// Cypher (Neo4j) returns RelationID / NodeID values; the SQL (Postgres) gets them as {RelationIDs} / {NodeIDs}.
+var _c2sLast = null;
+function openCypher2SqlDialog() {
+  document.getElementById('c2s-modal').style.display = 'flex';
+  setTimeout(function () { document.getElementById('c2s-cypher').focus(); }, 50);
+}
+function closeCypher2SqlDialog() { document.getElementById('c2s-modal').style.display = 'none'; }
+function _c2sStatus(text, kind) {
+  var el = document.getElementById('c2s-status');
+  el.style.color = kind === 'error' ? '#e05560' : (kind === 'ok' ? '#4caf50' : '#8fb8ff');
+  el.textContent = text || '';
+}
+async function runCypher2Sql() {
+  var cyEl = document.getElementById('c2s-cypher'), sqlEl = document.getElementById('c2s-sql');
+  var btn = document.getElementById('c2s-run-btn'), out = document.getElementById('c2s-result');
+  var cypher = cyEl.value.trim(), sql = sqlEl.value.trim();
+  if (!cypher) { _c2sStatus('Write the Cypher query first.', 'error'); return; }
+  if (!sql) { _c2sStatus('Write the SQL query first.', 'error'); return; }
+  btn.disabled = true; out.innerHTML = ''; _c2sLast = null;
+  document.getElementById('c2s-csv-btn').style.display = 'none';
+  try {
+    _c2sStatus('Checking the Cypher query\u2026');
+    var an = await api('/api/cypher2sql/analyze', { cypher: cypher });
+    if (an.error) { _c2sStatus(an.error, 'error'); return; }
+    if (!an.explicit) {
+      var ok = await _askYesNo('Correct the Cypher query?',
+        'Your query does not return ' + an.kind + ' explicitly. The RETURN clause will be changed.\n\n' +
+        'Original:  RETURN ' + an.originalReturn + '\n' +
+        'Corrected: RETURN DISTINCT ' + an.variable + '.' + an.kind + ' AS ' + an.kind + '\n\n' +
+        (an.note ? an.note + '\n\n' : '') + 'Replace your Cypher with the corrected query and run it?');
+      if (!ok) { _c2sStatus('Cancelled: the Cypher query was not changed and nothing was run.'); return; }
+      cypher = an.fixedCypher; cyEl.value = cypher;
+    }
+    _c2sStatus('Running the Cypher query on Neo4j, then the SQL query on Postgres\u2026');
+    var job = await api('/api/cypher2sql/run', { cypher: cypher, sql: sql });
+    _c2sJobId = job.jobId;
+    document.getElementById('c2s-stop-btn').style.display = '';
+    var r = await _c2sPoll(job.jobId, an.kind);
+    document.getElementById('c2s-stop-btn').style.display = 'none';
+    if (!r) return;
+    if (r.message) { _c2sStatus(r.message); return; }
+    _c2sLast = r;
+    api('/api/cypher2sql/history', { cypher: cypher, sql: sql, count: r.rowCount }).catch(function () {});   // fire and forget
+    _c2sStatus(r.idCount.toLocaleString() + ' ' + r.idKind + ' values from Neo4j (' + (r.cypherMs / 1000).toFixed(1) + ' s) \u2192 ' +
+      r.rowCount.toLocaleString() + ' row' + (r.rowCount === 1 ? '' : 's') + ' from Postgres (' + (r.sqlMs / 1000).toFixed(1) + ' s)' +
+      (r.truncated ? '; the first ' + r.rows.length.toLocaleString() + ' are shown' : ''), 'ok');
+    var html = '<div style="overflow:auto;max-height:320px;border:1px solid #2a3050;border-radius:6px"><table style="border-collapse:collapse;font-size:12px;width:100%"><thead><tr>';
+    r.fields.forEach(function (f) { html += '<th style="position:sticky;top:0;background:#1a2040;color:#c0c4d4;text-align:left;padding:5px 8px;border-bottom:1px solid #2a3050">' + escHtml(f) + '</th>'; });
+    html += '</tr></thead><tbody>';
+    r.rows.forEach(function (row) {
+      html += '<tr>';
+      row.forEach(function (v) {
+        var t = v == null ? '' : (typeof v === 'object' ? JSON.stringify(v) : String(v));
+        html += '<td style="padding:4px 8px;border-bottom:1px solid #1a2040;color:#c8d0e8;max-width:420px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="' + escHtml(t) + '">' + escHtml(t) + '</td>';
+      });
+      html += '</tr>';
+    });
+    out.innerHTML = html + '</tbody></table></div>';
+    document.getElementById('c2s-csv-btn').style.display = r.rows.length ? '' : 'none';
+  } catch (e) {
+    _c2sStatus(e && e.message ? e.message : String(e), 'error');
+  } finally {
+    btn.disabled = false;
+    document.getElementById('c2s-stop-btn').style.display = 'none';
+    _c2sJobId = null;
+  }
+}
+
+// progress of the running job: ids found in Neo4j so far, then the ids submitted to Postgres and how long that query has run
+var _c2sJobId = null;
+function _c2sSecs(ms) { var s = Math.round(ms / 1000); return s < 60 ? s + ' s' : Math.floor(s / 60) + ' min ' + (s % 60) + ' s'; }
+async function _c2sPoll(jobId, kind) {
+  var fails = 0;
+  while (true) {
+    await new Promise(function (res) { setTimeout(res, 1000); });
+    var p;
+    try { p = await api('/api/cypher2sql/progress?id=' + encodeURIComponent(jobId), null, 'GET'); fails = 0; }
+    catch (e) {
+      if (/Session expired/i.test(e.message || '') || ++fails > 15) throw e;
+      continue;
+    }
+    if (p.phase === 'cypher') {
+      _c2sStatus('Step 1 of 2 \u2014 Neo4j: ' + p.idCount.toLocaleString() + ' ' + p.kind + ' values found so far (' + p.records.toLocaleString() + ' rows read, ' + _c2sSecs(p.elapsedMs) + ')\u2026');
+    } else if (p.phase === 'sql') {
+      _c2sStatus('Step 2 of 2 \u2014 Neo4j gave ' + p.idCount.toLocaleString() + ' ' + p.kind + ' values (' + _c2sSecs(p.cypherMs) + '); ' +
+                 'they were submitted to Postgres, the SQL query has been running for ' + _c2sSecs(p.phaseMs) + '\u2026');
+    } else if (p.phase === 'error') {
+      _c2sStatus(p.error || 'Failed.', 'error');
+      return null;
+    } else if (p.phase === 'done') {
+      return p.result;
+    }
+  }
+}
+async function stopCypher2Sql() {
+  try { await api('/api/cypher2sql/cancel', {}); _c2sStatus('Stopping\u2026'); } catch (e) { _c2sStatus(e.message, 'error'); }
+}
+function cypher2SqlDownloadCsv() {
+  if (!_c2sLast) return;
+  var q = function (v) { var t = v == null ? '' : (typeof v === 'object' ? JSON.stringify(v) : String(v)); return /[",\n\r]/.test(t) ? '"' + t.replace(/"/g, '""') + '"' : t; };
+  var csv = [_c2sLast.fields.map(q).join(',')].concat(_c2sLast.rows.map(function (r) { return r.map(q).join(','); })).join('\r\n');
+  var a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8' }));
+  a.download = 'cypher2sql.csv';
+  document.body.appendChild(a); a.click(); a.remove();
+}
+
+
+// ── Cypher2SQL: Cypher editor with autocomplete + lint (same pipeline as the Sankey Cypher box) ───────────────────────────
+function onC2sCypherInput(ta) {
+  _acBoxId = 'c2s-autocomplete';
+  _lintPanelId = 'c2s-lint-panel';
+  cypherAutoResize(ta);
+  _acTrigger(ta);
+  var structErr = cypherStructuralCheck(ta.value);
+  if (structErr) { showCypherLint('error', structErr); return; }
+  showCypherLint(null);
+  if (_lintDebounce) clearTimeout(_lintDebounce);
+  var _caret = ta.selectionStart;
+  if (ta.value[_caret - 1] === '|' && /[\])]/.test(ta.value[_caret] || '')) return;   // incomplete on purpose while a name is picked
+  _lintDebounce = setTimeout(function () {
+    _lintDebounce = null;
+    _lintPanelId = 'c2s-lint-panel';
+    runCypherExplainLint(ta.value);
+  }, 1200);
+}
+function onC2sCypherKeydown(e) {
+  _acBoxId = 'c2s-autocomplete';
+  _lintPanelId = 'c2s-lint-panel';
+  if (_acHandleKey(e)) return;
+  if (e.ctrlKey && e.key === 'Enter') { e.preventDefault(); runCypher2Sql(); }
+}
+
+// Loads a Cypher + SQL pair into the Cypher2SQL dialog (opens it)
+function _c2sLoad(cypher, sql) {
+  openCypher2SqlDialog();
+  var cy2 = document.getElementById('c2s-cypher');
+  cy2.value = cypher || '';
+  document.getElementById('c2s-sql').value = sql || '';
+  document.getElementById('c2s-result').innerHTML = '';
+  _c2sStatus('');
+  onC2sCypherInput(cy2);
+}
+
+// ── Cypher2SQL history (search, date range, latest-only, sort, scroll position, Reopen, Open in) ────────────────────────
+var _c2hRows = [], _c2hRange = 'all', _c2hSortField = 'date', _c2hSortDir = 'desc';
+var C2H_SCROLL_KEY = 'cypher2sql_history_scroll_v1';
+var _c2hSuppressSave = false, _c2hScrollAttached = false;
+
+function _c2hClose() {
+  _c2hSuppressSave = true;
+  document.getElementById('c2s-history-modal').style.display = 'none';
+  setTimeout(function () { _c2hSuppressSave = false; }, 150);
+}
+function _c2hSaveScroll(evt) {
+  if (_c2hSuppressSave) return;
+  var el = (evt && evt.target) || document.getElementById('c2h-scroll');
+  try { localStorage.setItem(C2H_SCROLL_KEY, String(el.scrollTop)); } catch (e) {}
+}
+function _c2hRestoreScroll() {
+  var saved = 0;
+  try { saved = parseInt(localStorage.getItem(C2H_SCROLL_KEY), 10) || 0; } catch (e) {}
+  requestAnimationFrame(function () { requestAnimationFrame(function () {
+    var el = document.getElementById('c2h-scroll'); if (el) el.scrollTop = saved;
+    _c2hSuppressSave = false;
+  }); });
+}
+async function openCypher2SqlHistory() {
+  var modal = document.getElementById('c2s-history-modal'), status = document.getElementById('c2h-status');
+  _c2hSuppressSave = true;
+  document.getElementById('c2h-tbody').innerHTML = '';
+  document.getElementById('c2h-search').value = '';
+  document.getElementById('c2h-dedupe').checked = (localStorage.getItem('c2h-dedupe-pref') === 'true');
+  _c2hRange = 'all'; _c2hSortField = 'date'; _c2hSortDir = 'desc';
+  status.textContent = 'Loading\u2026';
+  modal.style.display = 'flex';
+  if (!_c2hScrollAttached) { document.getElementById('c2h-scroll').addEventListener('scroll', _c2hSaveScroll); _c2hScrollAttached = true; }
+  try {
+    var data = await api('/api/cypher2sql/history');
+    _c2hRows = (data.rows || []).map(function (r) {
+      var t = new Date(r.date).getTime();
+      return { date: r.date, cypher: r.cypher, sql: r.sql, count: r.count, _time: isNaN(t) ? 0 : t };
+    });
+    _c2hUpdateChips(); _c2hUpdateSortHeaders(); _c2hRender(); _c2hRestoreScroll();
+  } catch (e) {
+    status.textContent = 'Error loading history: ' + e.message;
+    _c2hSuppressSave = false;
+  }
+}
+function _c2hSetRange(r) { _c2hRange = r; _c2hUpdateChips(); _c2hRender(); }
+function _c2hUpdateChips() {
+  document.querySelectorAll('#c2h-date-chips .ch-chip').forEach(function (b) { b.classList.toggle('active', b.getAttribute('data-range') === _c2hRange); });
+}
+function _c2hSetSort(f) {
+  if (_c2hSortField === f) _c2hSortDir = _c2hSortDir === 'asc' ? 'desc' : 'asc'; else { _c2hSortField = f; _c2hSortDir = 'desc'; }
+  _c2hUpdateSortHeaders(); _c2hRender();
+}
+function _c2hUpdateSortHeaders() {
+  var arrow = _c2hSortDir === 'asc' ? ' \u25B2' : ' \u25BC';
+  document.getElementById('c2h-th-date').textContent  = 'Date' + (_c2hSortField === 'date' ? arrow : '');
+  document.getElementById('c2h-th-count').textContent = '# rows' + (_c2hSortField === 'count' ? arrow : '');
+}
+function _c2hRender() {
+  var status = document.getElementById('c2h-status'), tbody = document.getElementById('c2h-tbody');
+  var search = (document.getElementById('c2h-search').value || '').trim().toLowerCase();
+  var dedupe = document.getElementById('c2h-dedupe').checked;
+  localStorage.setItem('c2h-dedupe-pref', dedupe ? 'true' : 'false');
+  var rows = _c2hRows, total = rows.length;
+  if (_c2hRange !== 'all') {
+    var cutoff;
+    if (_c2hRange === 'today') { var d0 = new Date(); d0.setHours(0, 0, 0, 0); cutoff = d0.getTime(); }
+    else if (_c2hRange === '7d') cutoff = Date.now() - 7 * 24 * 3600 * 1000;
+    else if (_c2hRange === '30d') cutoff = Date.now() - 30 * 24 * 3600 * 1000;
+    if (cutoff !== undefined) rows = rows.filter(function (r) { return r._time >= cutoff; });
+  }
+  if (search) rows = rows.filter(function (r) { return ((r.cypher || '') + '\n' + (r.sql || '')).toLowerCase().indexOf(search) !== -1; });
+  if (dedupe) {
+    var latest = {};
+    rows.forEach(function (r) { var k = r.cypher + '\u0000' + r.sql; if (!latest[k] || r._time > latest[k]._time) latest[k] = r; });
+    rows = Object.keys(latest).map(function (k) { return latest[k]; });
+  }
+  var shown = rows.length;
+  rows = rows.slice().sort(function (a, b) {
+    var av = _c2hSortField === 'count' ? (Number(a.count) || 0) : a._time, bv = _c2hSortField === 'count' ? (Number(b.count) || 0) : b._time;
+    return _c2hSortDir === 'asc' ? av - bv : bv - av;
+  });
+  status.textContent = total === 0 ? 'No history yet.' :
+    'Showing ' + shown.toLocaleString() + ' of ' + total.toLocaleString() + ' quer' + (total === 1 ? 'y' : 'ies') + (shown === 0 ? ' \u2014 no matches.' : '');
+  tbody.innerHTML = '';
+  var cell = function (extra) { var td = document.createElement('td'); td.style.cssText = 'padding:5px 10px;border-bottom:1px solid #2a3050;vertical-align:top;' + (extra || ''); return td; };
+  rows.forEach(function (r) {
+    var tr = document.createElement('tr');
+    var dt; try { dt = new Date(r.date).toLocaleString(); } catch (e) { dt = r.date; }
+    var tdDate = cell('white-space:nowrap;color:#a0aec0;font-size:12px'); tdDate.textContent = dt;
+    var tdCount = cell('white-space:nowrap;text-align:right;color:#7ee8a2;font-size:12px'); tdCount.textContent = typeof r.count === 'number' ? r.count.toLocaleString() : r.count;
+    var load = function () { _c2hClose(); _c2sLoad(r.cypher, r.sql); };
+    var mk = function (txt) {
+      var td = cell('font-family:monospace;font-size:12px;word-break:break-all;cursor:pointer;color:#e2e8f0;max-width:340px');
+      td.innerHTML = _chHighlight(txt, search);
+      td.title = 'Click to load the Cypher and SQL into Cypher2SQL';
+      td.addEventListener('click', load);
+      return td;
+    };
+    var tdReopen = cell('white-space:nowrap;text-align:center;padding:5px 6px');
+    var rb = document.createElement('button');
+    rb.textContent = 'Reopen'; rb.title = 'Load the Cypher and SQL into Cypher2SQL';
+    rb.style.cssText = 'background:#252a40;border:1px solid #3a4060;border-radius:5px;color:#a0b0d0;font-size:12px;padding:3px 9px;cursor:pointer';
+    rb.addEventListener('click', load);
+    tdReopen.appendChild(rb);
+    var tdOpen = cell('white-space:nowrap;text-align:center');
+    var sel = document.createElement('select');
+    sel.style.cssText = 'background:#1a1f35;border:1px solid #3a4060;border-radius:5px;color:#c8d0e8;font-size:12px;padding:3px 8px;cursor:pointer;outline:none';
+    [['c2s', 'Cypher2SQL'], ['graph', '\uD83D\uDCCA Graph (Cypher)'], ['sankey', '\uD83D\uDD00 Sankey (Cypher)'], ['sql', 'SQL editor (SQL)']].forEach(function (o) {
+      var op = document.createElement('option'); op.value = o[0]; op.textContent = o[1]; sel.appendChild(op);
+    });
+    sel.addEventListener('change', function () {
+      var dest = sel.value;
+      _c2hClose();
+      if (dest === 'graph') showCypherEditor(r.cypher);
+      else if (dest === 'sankey') {
+        var ta = document.getElementById('sankey-cypher');
+        if (ta) { openSankeyDialog(); ta.value = r.cypher; onSankeyCypherInput(ta); }
+      } else if (dest === 'sql') {
+        openSqlDialog();
+        var sa = document.getElementById('sql-input'); if (sa) sa.value = r.sql;
+      } else _c2sLoad(r.cypher, r.sql);
+      setTimeout(function () { sel.value = 'c2s'; }, 300);
+    });
+    tdOpen.appendChild(sel);
+    tr.appendChild(tdDate); tr.appendChild(tdCount); tr.appendChild(mk(r.cypher)); tr.appendChild(mk(r.sql)); tr.appendChild(tdReopen); tr.appendChild(tdOpen);
+    tbody.appendChild(tr);
+  });
 }
