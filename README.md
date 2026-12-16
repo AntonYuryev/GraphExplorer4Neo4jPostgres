@@ -15,6 +15,7 @@ graph-explorer/
   server.js                       Backend server (Node.js/Express) — auth, graph/DB APIs, agent process supervisor,
                                    Database -> Import RNEF / Curate / Update relations job runners
   agent_service.py                AI agent backend (Python/FastAPI) — LLM chat loop, Cypher/SQL execution
+  ncbi_articles.py                NCBI PubMed/PMC backup for Europe PMC: article lookup, search and full text (imported by agent_service.py)
   summarize_agent.py              Literature summarization agent (default outline, Methods/Procedures prompts)
   text2cypher_agent.py            Natural-language → Cypher agent
   agent_skills/                   Small editable skill files (*.md) pulled into the agent prompts only when relevant
@@ -27,6 +28,8 @@ graph-explorer/
   rnef_import_runner.py           Database -> Import RNEF: loads .rnef/.xml files into Neo4j + Postgres (started by server.js)
   curation_runner.py              Database -> Curate / Update relations: refreshes relation reference/sentence
                                    counts in Neo4j from Postgres (started by server.js)
+  node_citation_runner.py         Database -> Node citation count: counts the references of each node's relations, per relation
+                                   type, and stores them with the node in Postgres (started by server.js)
   ResnetGraph/
     ElsevierAPI/                  The subset of the ElsevierAPI Python library the runners import
                                    (api/EmbioPSG_API, api/ResnetAPI, utils) — also published separately, see "Releasing to GitHub"
