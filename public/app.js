@@ -783,6 +783,7 @@ function showApp() {
     document.getElementById('mi-import-rnef').style.display = '';
     document.getElementById('mi-curate').style.display = '';
     document.getElementById('mi-refcount').style.display = '';
+    document.getElementById('mi-node-citation').style.display = '';
   }
   // Initialise Agentic AI (show button, load LLM config)
   window._currentUser = { name: currentUser, role: currentRole };
@@ -4445,6 +4446,126 @@ async function stopCurate() {
     errEl.style.display = '';
   }
 }
+
+// ─── Database → Node citation count (admin) ─────────────────────────────────
+var _ncRunning = false, _ncSince = 0, _ncPollHandle = null, _ncFails = 0;
+
+async function openNodeCitationDialog() {
+  document.getElementById('node-citation-modal').style.display = 'flex';
+  var errEl = document.getElementById('nc-error');
+  errEl.style.display = 'none';
+  if (_ncRunning) return;   // reopened mid-run: keep the live view
+  document.getElementById('nc-run-btn').disabled = true;
+  try {
+    var data = await api('/api/node-citation/reltypes', null, 'GET');   // from the cached schema, without is_a / part_of / derivative_of
+    var box = document.getElementById('nc-types');
+    box.innerHTML = (data.relTypes || []).map(function (t, i) {
+      return '<label style="display:flex;align-items:center;gap:6px;padding:2px 0;break-inside:avoid;cursor:pointer"><input type="checkbox" style="display:inline-block;width:auto;margin:0;padding:0" class="nc-type" value="' + escHtml(t) + '" checked onchange="_ncUpdateCount()"> ' + escHtml(t) + '</label>';
+    }).join('') || '<span style="color:#7a8099">No relation types in the schema.</span>';
+    _ncUpdateCount();
+    await _ncReattach();
+  } catch (e) {
+    errEl.textContent = e.message || String(e);
+    errEl.style.display = '';
+  }
+}
+function _ncChecked() { return Array.prototype.map.call(document.querySelectorAll('#nc-types .nc-type:checked'), function (c) { return c.value; }); }
+function _ncSelectAll(on) { document.querySelectorAll('#nc-types .nc-type').forEach(function (c) { c.checked = on; }); _ncUpdateCount(); }
+function _ncUpdateCount() {
+  var all = document.querySelectorAll('#nc-types .nc-type').length, n = _ncChecked().length;
+  document.getElementById('nc-count').textContent = n + ' of ' + all + ' relation types selected';
+  document.getElementById('nc-run-btn').disabled = _ncRunning || !n;
+}
+function _ncSetBusy(busy) {
+  _ncRunning = busy;
+  var stopBtn = document.getElementById('nc-stop-btn');
+  stopBtn.style.display = busy ? '' : 'none'; stopBtn.disabled = false;
+  document.querySelectorAll('#nc-types .nc-type').forEach(function (c) { c.disabled = busy; });
+  ['nc-all-btn', 'nc-none-btn'].forEach(function (id) { document.getElementById(id).disabled = busy; });
+  _ncUpdateCount();
+}
+function closeNodeCitationDialog() {
+  document.getElementById('node-citation-modal').style.display = 'none';
+  if (_ncRunning) showAlignHint('Node citation count continues to run in the background. Reopen Database → Node citation count to see its progress.', true);
+}
+async function runNodeCitation() {
+  if (_ncRunning) return;
+  var types = _ncChecked();
+  if (!types.length) return;
+  if (!confirm('Count node citations for ' + types.length + ' relation type(s) and write the results to Postgres?\n\nThis can take a long time on a large database.')) return;
+  var errEl = document.getElementById('nc-error');
+  errEl.style.display = 'none';
+  var msgEl = document.getElementById('nc-messages');
+  msgEl.textContent = ''; _irnAnsiColor = null; _ncSince = 0;
+  _ncSetBusy(true);
+  try {
+    await api('/api/node-citation/start', { relTypes: types });
+  } catch (e) {
+    errEl.textContent = e.message || String(e);
+    errEl.style.display = '';
+    _ncSetBusy(false);
+    if (/already in progress/i.test(e.message || '')) _ncReattach();
+    return;
+  }
+  msgEl.style.display = '';
+  document.getElementById('nc-status').style.display = '';
+  if (_ncPollHandle) clearTimeout(_ncPollHandle);
+  _pollNodeCitation();
+}
+async function stopNodeCitation() {
+  if (!_ncRunning) return;
+  if (!confirm('Stop the node citation count run?\n\nCitation counts already written stay; the relation type in progress is incomplete.')) return;
+  var btn = document.getElementById('nc-stop-btn');
+  btn.disabled = true;
+  try { await api('/api/node-citation/stop', {}); }
+  catch (e) { btn.disabled = false; var errEl = document.getElementById('nc-error'); errEl.textContent = e.message || String(e); errEl.style.display = ''; }
+}
+function _ncApplyJob(job) {
+  var st = document.getElementById('nc-status');
+  st.style.display = '';
+  var elapsed = job.done && job.totalMs != null ? job.totalMs : (job.startedAt ? Date.now() + (job.serverNow - Date.now()) - job.startedAt : 0);
+  var mins = ' <span style="color:#7a8099">— ' + (job.done ? 'total ' : 'elapsed ') + (elapsed / 60000).toFixed(1) + ' min</span>';
+  if (job.running) st.innerHTML = '<span style="color:#8fb8ff">⏳ ' + escHtml(job.detail || 'Starting…') + '</span>' + mins;
+  else if (job.done) st.innerHTML = job.stopped ? '<b style="color:#ffd166">Stopped.</b>' + mins
+    : job.error ? '<b style="color:#e05560">Failed.</b> ' + escHtml(job.error) + mins
+    : '<b style="color:#7ee8a2">Finished.</b> See the report below.' + mins;
+}
+async function _pollNodeCitation() {
+  var msgEl = document.getElementById('nc-messages');
+  try {
+    var job = await api('/api/node-citation/progress?since=' + _ncSince, null, 'GET');
+    if (job.noJob) { _ncSetBusy(false); return; }
+    if (job.messages && job.messages.length) {
+      var atBottom = msgEl.scrollHeight - msgEl.scrollTop - msgEl.clientHeight < 30;
+      _irnAppendAnsi(msgEl, job.messages);
+      if (atBottom) msgEl.scrollTop = msgEl.scrollHeight;
+    }
+    _ncSince = job.next;
+    _ncApplyJob(job);
+    if (job.done) { _ncSetBusy(false); return; }
+    _ncFails = 0;
+    _ncPollHandle = setTimeout(_pollNodeCitation, 1000);
+  } catch (e) {
+    _ncFails++;
+    document.getElementById('nc-status').innerHTML = '<span style="color:#e0a050">Lost contact with the server (' + escHtml(e.message || String(e)) + ') — retrying…</span>';
+    if (_ncFails < 30) { _ncPollHandle = setTimeout(_pollNodeCitation, 3000); return; }
+    _ncFails = 0; _ncSetBusy(false);
+  }
+}
+async function _ncReattach() {
+  try {
+    var job = await api('/api/node-citation/progress?since=0', null, 'GET');
+    if (job.noJob) return;
+    var msgEl = document.getElementById('nc-messages');
+    msgEl.style.display = ''; msgEl.textContent = ''; _irnAnsiColor = null;
+    _irnAppendAnsi(msgEl, job.messages || []);
+    msgEl.scrollTop = msgEl.scrollHeight;
+    _ncSince = job.next;
+    _ncApplyJob(job);
+    if (job.running) { _ncSetBusy(true); if (_ncPollHandle) clearTimeout(_ncPollHandle); _ncPollHandle = setTimeout(_pollNodeCitation, 1000); }
+  } catch (e) { /* no job */ }
+}
+
 
 function closeCurateDialog() {
   document.getElementById('curate-modal').style.display = 'none';
