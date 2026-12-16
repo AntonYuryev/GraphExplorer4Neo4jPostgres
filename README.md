@@ -50,7 +50,7 @@ graph-explorer/
     vendor/                       Bundled third-party JS libraries (Cytoscape.js + its dagre/klay layout
                                    extensions, D3 + d3-sankey, ExcelJS, JSZip) — loaded locally, not from a CDN
   docs/                           Graph_Explorer_User_Manual.docx (end users), Graph_Explorer_FRD.docx (functional requirements)
-  logs/                           Run logs written at runtime (gitignored): logs/import_logs, logs/curation_logs
+  logs/                           Run logs written at runtime (gitignored): logs/import_logs, logs/curation_logs, logs/node_citation_logs
   github-upload.js, github-download.js   Publish to / restore from the GitHub repositories (see "Releasing to GitHub")
   .github/workflows/codeql.yml    CodeQL code scanning (JavaScript/TypeScript and Python)
 ```
