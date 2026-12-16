@@ -2162,7 +2162,7 @@ async function agentBuildGraph(text) {
 
 // ── Build graph chat: "Find entities" (Medscan markup) ───────────────────────────────────────────────────────
 // The text of the input box is marked up by Medscan (/api/agent/medscan-markup: the sentence pipeline up to conceptscan).
-// The marked-up text is shown in a clickable box; clicking it sends the text, with every marked entity written under its
+// The marked-up text is shown in a box; the "Build graph from text" button under it sends the text, with every marked entity written under its
 // database name, to the graph builder (parse_BuildGraph_message): one sentence = entities linked in the order they are mentioned.
 var _agentMarkupColors = { Protein: '#2f6f4f', SmallMol: '#8a5a1f', Disease: '#7a2f3f', CellProcess: '#4a3f8a', CellType: '#1f6a7a', Complex: '#2f6f4f', FunctionalClass: '#2f6f4f' };
 
@@ -2202,10 +2202,9 @@ function _agentAppendMarkupBox(r) {
   if (abbrs.length) head.textContent += ' Abbreviations defined in the text: ' + abbrs.map(function(a) { return a + ' = ' + r.abbreviations[a]; }).join('; ') + '.';
   bubble.appendChild(head);
   var box = document.createElement('div');
-  box.style.cssText = 'margin-top:8px;background:#0d1220;border:1px solid #2a4a7f;border-radius:6px;padding:8px 10px;font-size:12px;color:#c8d0e8;white-space:pre-wrap;word-break:break-word;cursor:pointer;line-height:1.9';
-  box.title = 'Click to build the graph from this text';
+  box.style.cssText = 'margin-top:8px;background:#0d1220;border:1px solid #2a4a7f;border-radius:6px;padding:8px 10px;font-size:12px;color:#c8d0e8;white-space:pre-wrap;word-break:break-word;cursor:text;line-height:1.9';
+  // the text is only read and selected here: clicking it must NOT start a build (a click while scrolling started pathway building by accident)
   box.setAttribute('data-markup', r.markup || '');
-  box.setAttribute('onclick', 'agentBuildGraphFromMarkup(this)');
   (r.sentences || []).forEach(function(sent, si) {
     var versions = sent.versions || (sent.segments ? [{ segments: sent.segments, cartridges: [] }] : []);
     versions.forEach(function(ver, vi) {
@@ -2242,6 +2241,12 @@ function _agentAppendMarkupBox(r) {
   hint.textContent = 'Hover an entity to see its MedScan ID, URN and name. A dashed outline means the same name was recognised elsewhere in the text and is marked here too. Each sentence links its entities in the order they are mentioned (subject first).';
   box.appendChild(hint);
   bubble.appendChild(box);
+  var buildBtn = document.createElement('button');
+  buildBtn.textContent = '\uD83D\uDD78 Build graph from text';
+  buildBtn.title = 'Build the graph from the text above, with the entities marked by Medscan';
+  buildBtn.style.cssText = 'margin-top:8px;padding:5px 12px;background:#4f8ef7;border:none;border-radius:5px;color:#fff;font-size:12px;font-weight:600;cursor:pointer';
+  buildBtn.onclick = function() { agentBuildGraphFromMarkup(box); };
+  bubble.appendChild(buildBtn);
   container.appendChild(bubble);
   container.scrollTop = container.scrollHeight;
 }
