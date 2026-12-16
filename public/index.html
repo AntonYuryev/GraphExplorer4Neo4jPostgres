@@ -341,6 +341,12 @@
           </div>
         </div>
         <div class="menu-item" onclick="openSql2CypherDialog();closeMenus()" title="Run a Postgres query on reference or node and show the matching relations / nodes from Neo4j">SQL2Cypher</div>
+        <div class="menu-item has-sub" id="mi-cypher2sql" style="display:none">Cypher2SQL
+          <div class="menu-submenu">
+            <div class="menu-item" onclick="openCypher2SqlDialog();closeMenus()" title="Run a Neo4j query that returns RelationID or NodeID values, then a Postgres query on those ids">Open Cypher2SQL</div>
+            <div class="menu-item" onclick="openCypher2SqlHistory();closeMenus()">Cypher2SQL history</div>
+          </div>
+        </div>
         <div class="menu-separator"></div>
         <div class="menu-item" onclick="openLoadNodePropertiesDialog();closeMenus()">Load node properties</div>
         <div class="menu-item" onclick="loadSimilarRelations();closeMenus()">Load similar relations</div>
@@ -356,9 +362,6 @@
         <div class="menu-separator"></div>
         <!-- Enabled while nodes or relations are selected in the graph view (user / admin only) — see updateDeleteDbMenu() -->
         <div class="menu-item disabled" id="mi-delete-db" title="Select nodes or relations in the graph first" onclick="deleteSelectedFromDatabase();closeMenus()">Delete selected from database</div>
-        <!-- Enabled while two or more nodes are selected (user / admin only) — see updateDeleteDbMenu() -->
-        <div class="menu-item disabled" id="mi-merge-db" title="Select two or more entities in the graph first" onclick="openMergeEntitiesDialog();closeMenus()">Merge selected entities</div>
-        <div class="menu-item disabled" id="mi-merge-rel" title="Select two or more relations in the graph first" onclick="openMergeRelationsDialog();closeMenus()">Merge selected relations</div>
         <div class="menu-separator"></div>
         <div class="menu-item" onclick="openStatisticsDialog();closeMenus()">Statistics</div>
         <div class="menu-item" onclick="reloadDatabaseSchema();closeMenus()" title="Read labels, relation types and property keys from the database again (the schema is cached)">Reload schema</div>
@@ -375,7 +378,12 @@
         <div class="menu-item" onclick="deleteSelection();closeMenus()">Delete selected</div>
         <div class="menu-item" onclick="clearGraph();closeMenus()">Clear graph</div>
         <div class="menu-separator"></div>
-        <div class="menu-item" id="me-create-relation" style="display:none;color:#3a4060;pointer-events:none" onclick="openRelationCurationDialog();closeMenus()">Create/Edit Binary/HyperEdge Relation</div>
+        <div class="menu-item" id="me-create-relation" style="display:none;color:#3a4060;pointer-events:none" onclick="openBinaryRelationDialog();closeMenus()" title="Select exactly two entities">Create/Edit Binary Relation</div>
+        <div class="menu-item" id="me-create-hyperedge" style="display:none;color:#3a4060;pointer-events:none" onclick="openHyperEdgeRelationDialog();closeMenus()" title="Select three or more entities">Create/Edit Hyperedge Relation</div>
+        <div class="menu-separator"></div>
+        <!-- Enabled while two or more nodes / relations are selected (user / admin only) — see updateDeleteDbMenu() -->
+        <div class="menu-item disabled" id="mi-merge-db" title="Select two or more entities in the graph first" onclick="openMergeEntitiesDialog();closeMenus()">Merge selected entities</div>
+        <div class="menu-item disabled" id="mi-merge-rel" title="Select two or more relations in the graph first" onclick="openMergeRelationsDialog();closeMenus()">Merge selected relations</div>
       </div>
     </div>
 
@@ -650,6 +658,86 @@
       <div class="modal-actions" style="margin-top:12px">
         <button class="btn-ghost" onclick="document.getElementById('s2c-modal').style.display='none'">Close</button>
         <button class="btn-primary" id="s2c-run-btn" onclick="runSql2Cypher()">▶ Run</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Cypher2SQL: Neo4j query -> RelationID / NodeID -> Postgres query -->
+  <div id="c2s-modal" class="modal-backdrop" style="display:none">
+    <div class="modal-box" style="width:1100px;max-width:95vw;max-height:94vh;overflow-y:auto" onclick="event.stopPropagation()">
+      <h3>Cypher2SQL</h3>
+      <div style="background:#14203a;border:1px solid #2a4a7a;border-radius:6px;padding:10px 12px;font-size:12px;line-height:1.55;color:#a8c4ee;margin:-2px 0 10px">
+        <b>How it works.</b> The <b>Cypher</b> query runs on Neo4j and gives a list of ids; the <b>SQL</b> query runs on Postgres and receives that list.<br>
+        <b>1. Cypher</b> must return <code style="background:#1a1f33;padding:1px 5px;border-radius:3px;color:#8899cc">RelationID</code> (relations) or <code style="background:#1a1f33;padding:1px 5px;border-radius:3px;color:#8899cc">NodeID</code> (entities), e.g.
+        <code style="background:#1a1f33;padding:1px 5px;border-radius:3px;color:#8899cc">MATCH (a)-[r:Regulation]-&gt;(b) WHERE a.Name = 'TET1' RETURN r.RelationID AS RelationID</code> or
+        <code style="background:#1a1f33;padding:1px 5px;border-radius:3px;color:#8899cc">MATCH (n:Protein) RETURN n.NodeID AS NodeID</code>.
+        If your query returns something else (for example <code style="background:#1a1f33;padding:1px 5px;border-radius:3px;color:#8899cc">RETURN r</code> or <code style="background:#1a1f33;padding:1px 5px;border-radius:3px;color:#8899cc">RETURN n</code>), the app rewrites the RETURN clause and asks you to confirm.<br>
+        <b>2. SQL</b> must contain the clause <code style="background:#1a1f33;padding:1px 5px;border-radius:3px;color:#8899cc">WHERE id IN {RelationIDs}</code> when Cypher returns RelationID, or
+        <code style="background:#1a1f33;padding:1px 5px;border-radius:3px;color:#8899cc">WHERE id IN {NodeIDs}</code> when it returns NodeID. Spelling: a word in <b>curly braces</b>, no spaces, upper/lower case does not matter.
+        The braces are replaced by the distinct ids from Neo4j (list values are flattened). Use <code style="background:#1a1f33;padding:1px 5px;border-radius:3px;color:#8899cc">{RelationIDs}</code> for the tables
+        <code style="background:#1a1f33;padding:1px 5px;border-radius:3px;color:#8899cc">reference</code>, <code style="background:#1a1f33;padding:1px 5px;border-radius:3px;color:#8899cc">control</code> (their <code style="background:#1a1f33;padding:1px 5px;border-radius:3px;color:#8899cc">id</code> is the RelationID) and <code style="background:#1a1f33;padding:1px 5px;border-radius:3px;color:#8899cc">{NodeIDs}</code> for <code style="background:#1a1f33;padding:1px 5px;border-radius:3px;color:#8899cc">node</code>.<br>
+        Example: <code style="background:#1a1f33;padding:1px 5px;border-radius:3px;color:#8899cc">SELECT id, doi, pmid, msrc FROM reference WHERE id IN {RelationIDs}</code><br>
+        The SQL query is read-only (SELECT / WITH), one statement, no comments. Table names resolve to your schema.
+      </div>
+      <label style="font-size:12px;color:#c0c4d4">Cypher (Neo4j)</label>
+      <div style="position:relative;margin:4px 0 4px">
+        <textarea id="c2s-cypher" rows="6" spellcheck="false" data-minh="1" placeholder="MATCH (a)-[r:Regulation]->(b) WHERE a.Name = 'TET1' RETURN r.RelationID AS RelationID" oninput="onC2sCypherInput(this)" onkeydown="onC2sCypherKeydown(event)" style="min-height:120px;width:100%;box-sizing:border-box;padding:8px 10px;background:#12151f;color:#e0e0e0;border:1px solid #3a4160;border-radius:6px;font-family:Consolas,monospace;font-size:13px"></textarea>
+        <div id="c2s-autocomplete" style="display:none;position:absolute;left:0;top:100%;z-index:9999;min-width:220px;max-width:420px;max-height:220px;overflow-y:auto;background:#1a1f35;border:1px solid #4f8ef7;border-radius:6px;box-shadow:0 4px 18px rgba(0,0,0,0.5);font-size:13px;font-family:monospace"></div>
+      </div>
+      <div id="c2s-lint-panel" style="display:none;margin-bottom:8px"></div>
+      <label style="font-size:12px;color:#c0c4d4">SQL (Postgres) &mdash; the ids from Neo4j are <code style="background:#1a1f33;padding:1px 5px;border-radius:3px;color:#8899cc">{RelationIDs}</code> or <code style="background:#1a1f33;padding:1px 5px;border-radius:3px;color:#8899cc">{NodeIDs}</code></label>
+      <textarea id="c2s-sql" rows="6" spellcheck="false" placeholder="SELECT id, doi, pmid, msrc FROM reference WHERE id IN {RelationIDs}" style="width:100%;box-sizing:border-box;padding:8px 10px;background:#12151f;color:#e0e0e0;border:1px solid #3a4160;border-radius:6px;font-family:Consolas,monospace;font-size:13px;margin:4px 0 8px"></textarea>
+      <div id="c2s-status" style="min-height:18px;font-size:12px"></div>
+      <div id="c2s-result" style="margin-top:8px"></div>
+      <div class="modal-actions" style="margin-top:12px">
+        <button class="btn-ghost" id="c2s-stop-btn" style="display:none;border-color:#e05560;color:#e05560" onclick="stopCypher2Sql()" title="Cancel the running query">Stop</button>
+        <button class="btn-ghost" onclick="openCypher2SqlHistory()" title="Earlier Cypher + SQL pairs">History</button>
+        <button class="btn-ghost" id="c2s-csv-btn" style="display:none" onclick="cypher2SqlDownloadCsv()">Download CSV</button>
+        <button class="btn-ghost" onclick="closeCypher2SqlDialog()">Close</button>
+        <button class="btn-primary" id="c2s-run-btn" onclick="runCypher2Sql()">&#9654; Run</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Cypher2SQL history (same features as the Cypher / SQL history; every entry holds the Cypher AND the SQL query) -->
+  <div id="c2s-history-modal" class="modal-backdrop" style="display:none">
+    <div class="modal-box" style="min-width:860px;max-width:94vw;max-height:88vh;display:flex;flex-direction:column">
+      <h3 style="margin:0 0 12px">Cypher2SQL Query History</h3>
+      <p style="margin:0 0 10px;font-size:12px;color:#a0aec0">Click a row to load its Cypher and SQL into Cypher2SQL, or choose another destination from the dropdown.</p>
+      <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:8px">
+        <input type="text" id="c2h-search" placeholder="&#128269; Search Cypher and SQL&hellip;" oninput="_c2hRender()"
+          style="flex:1;min-width:200px;background:#1a1f35;border:1px solid #3a4060;border-radius:6px;color:#e2e8f0;font-size:13px;padding:6px 10px;outline:none">
+        <label style="display:flex;align-items:center;gap:5px;font-size:12px;color:#a0aec0;cursor:pointer;white-space:nowrap">
+          <input type="checkbox" id="c2h-dedupe" onchange="_c2hRender()" style="width:auto;margin:0"> Latest of each query pair only
+        </label>
+      </div>
+      <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-bottom:8px">
+        <span style="font-size:11px;color:#7a8099">When:</span>
+        <div id="c2h-date-chips" style="display:flex;gap:5px">
+          <button class="ch-chip" data-range="all"   onclick="_c2hSetRange('all')">All time</button>
+          <button class="ch-chip" data-range="today" onclick="_c2hSetRange('today')">Today</button>
+          <button class="ch-chip" data-range="7d"    onclick="_c2hSetRange('7d')">Last 7 days</button>
+          <button class="ch-chip" data-range="30d"   onclick="_c2hSetRange('30d')">Last 30 days</button>
+        </div>
+      </div>
+      <div id="c2h-status" style="color:#a0aec0;font-size:13px;margin-bottom:6px"></div>
+      <div id="c2h-scroll" style="overflow:auto;flex:1;min-height:0;border:1px solid #2a3050;border-radius:6px">
+        <table style="width:100%;border-collapse:collapse">
+          <thead>
+            <tr style="background:#1a1f35;position:sticky;top:0">
+              <th id="c2h-th-date" onclick="_c2hSetSort('date')" style="padding:7px 10px;text-align:left;font-size:12px;color:#a0aec0;font-weight:600;white-space:nowrap;border-bottom:1px solid #2a3050;cursor:pointer;user-select:none">Date</th>
+              <th id="c2h-th-count" onclick="_c2hSetSort('count')" style="padding:7px 10px;text-align:right;font-size:12px;color:#a0aec0;font-weight:600;white-space:nowrap;border-bottom:1px solid #2a3050;cursor:pointer;user-select:none"># rows</th>
+              <th style="padding:7px 10px;text-align:left;font-size:12px;color:#a0aec0;font-weight:600;border-bottom:1px solid #2a3050">Cypher</th>
+              <th style="padding:7px 10px;text-align:left;font-size:12px;color:#a0aec0;font-weight:600;border-bottom:1px solid #2a3050">SQL</th>
+              <th style="border-bottom:1px solid #2a3050"></th>
+              <th style="padding:7px 10px;text-align:center;font-size:12px;color:#a0aec0;font-weight:600;white-space:nowrap;border-bottom:1px solid #2a3050">Open in</th>
+            </tr>
+          </thead>
+          <tbody id="c2h-tbody"></tbody>
+        </table>
+      </div>
+      <div class="modal-actions" style="margin-top:12px">
+        <button class="btn-ghost" onclick="_c2hClose()">Close</button>
       </div>
     </div>
   </div>
@@ -2346,6 +2434,14 @@
       <button onclick="closeRelationCurationDialog()" style="background:none;border:none;color:#7a8099;font-size:22px;cursor:pointer;line-height:1;padding:0 4px">×</button>
     </div>
 
+    <div id="rc-he-note" style="display:none;background:#14203a;border:1px solid #2a4a7a;border-radius:6px;padding:10px 12px;font-size:12px;line-height:1.5;color:#a8c4ee">
+      <b>How a hyperedge is saved.</b> Set every entity to <b>&rarr; outbound</b> (regulator) or <b>&larr; inbound</b> (target).
+      A relation with the same RelationID is added <b>to the database for every outbound/inbound pair</b> of the selected entities,
+      and the references are stored once under that RelationID. The database itself has no hub node: the app draws the pairs as one
+      hyperedge hub, and that hub can only be saved to a <b>file</b> (File &rarr; Save), not to the database.
+      Entities left at "none" will not be connected to hyperedge node.
+    </div>
+
     <!-- Nodes -->
     <div>
       <div style="font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:#5a6080;margin-bottom:8px">Selected Nodes</div>
@@ -2412,6 +2508,8 @@
       </div>
       <div id="rc-ref-card" style="min-height:80px"></div>
     </div>
+
+    <label id="rc-copyrefs-row" style="display:none;align-items:center;gap:8px;font-size:13px;color:#c0c4d4;cursor:pointer"><input type="checkbox" id="rc-copyrefs" checked style="display:inline-block;width:auto;margin:0;padding:0"><span>Use references from selected relations to support the new relation <span id="rc-copyrefs-n" style="color:#7a8099"></span></span></label>
 
     <!-- Footer -->
     <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
