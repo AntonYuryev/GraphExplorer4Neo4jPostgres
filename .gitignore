@@ -36,6 +36,7 @@ __pycache__/
 *.pyc
 cypher_history.tsv
 sql_history.tsv
+cypher2sql_history.tsv
 
 # Per-user Pathway Collection Search indexes — derived/rebuildable from each
 # user's own local directory (via Settings → Pathway Collection → Index),
@@ -51,7 +52,7 @@ DatabasePowerRelease.zip
 *.rnef
 *.zip
 
-# Run logs: logs/import_logs (Database -> Import RNEF) and logs/curation_logs (Database -> Curate), one file per run
+# Run logs: logs/import_logs (Database -> Import RNEF), logs/curation_logs (Database -> Curate) and logs/node_citation_logs (Database -> Node citation count), one file per run
 logs/
 
 # Cached Database -> Statistics results (per user and database; recalculated by the Refresh button)
