@@ -77,6 +77,9 @@ if (helmet) app.use(helmet({
   },
 }));
 app.use(express.json({ limit: REQUEST_BODY_LIMIT }));
+// API answers are never cached by the browser: a cached GET (e.g. /api/auth/keepalive) replays its old X-Auth-Token header, and the
+// page then swaps an EXPIRED token in as the 'renewed' one and the next request signs the user out.
+app.use('/api', (req, res, next) => { res.set('Cache-Control', 'no-store'); next(); });
 app.use(express.urlencoded({ extended: true, limit: REQUEST_BODY_LIMIT }));
 app.use((err, req, res, next) => {
   if (err && (err.type === 'entity.too.large' || err.status === 413)) {
@@ -583,7 +586,9 @@ function authMiddleware(req, res, next) {
   let user;
   try {
     user = jwt.verify(header.slice(7), JWT_SECRET, { algorithms: ['HS256'] });
-  } catch {
+  } catch (jwtErr) {
+    // say WHY (expired vs bad signature) and for which request, so an unexpected sign-out can be traced
+    console.warn('[auth] 401 %s %s: %s%s', req.method, req.originalUrl.split('?')[0], jwtErr.name, jwtErr.expiredAt ? ' (expired ' + jwtErr.expiredAt.toISOString() + ')' : '');
     return res.status(401).json({ error: 'Invalid or expired token' });
   }
   req.user = user;
@@ -3625,6 +3630,281 @@ app.post('/api/sql-query', dbLimiter, authMiddleware, async (req, res) => {
   } catch (err) {
     res.status(400).json({ error: err.message });
   }
+});
+
+// ─── Database → Cypher2SQL (admin only) ───────────────────────────────────────
+// A Cypher query (Neo4j, read-only) returns RelationID or NodeID values; they are handed to a Postgres query written by the user,
+// where {RelationIDs} / {NodeIDs} stands for the list ("WHERE id IN {RelationIDs}").
+//   POST /api/cypher2sql/analyze  {cypher}      -> does the query return the ids explicitly? if not, the corrected query
+//   POST /api/cypher2sql/run      {cypher, sql} -> runs both, returns the rows of the SQL query
+const _c2sJobs = new Map();     // username -> the running / last Cypher2SQL job
+const C2S_MAX_IDS  = 3000000;   // ids taken from Neo4j
+const C2S_MAX_ROWS = 5000;      // rows sent to the browser
+
+// same length as q, with the contents of '..' / ".." strings and the comments blanked out
+function _c2sMask(q) {
+  let out = '', i = 0;
+  while (i < q.length) {
+    const c = q[i];
+    if (c === "'" || c === '"') {
+      out += c; i++;
+      while (i < q.length && q[i] !== c) { if (q[i] === '\\') { out += 'xx'; i += 2; continue; } out += 'x'; i++; }
+      if (i < q.length) { out += c; i++; }
+      continue;
+    }
+    if (c === '/' && q[i + 1] === '/') { while (i < q.length && q[i] !== '\n') { out += ' '; i++; } continue; }
+    if (c === '/' && q[i + 1] === '*') {
+      while (i < q.length && !(q[i] === '*' && q[i + 1] === '/')) { out += q[i] === '\n' ? '\n' : ' '; i++; }
+      if (i < q.length) { out += '  '; i += 2; }
+      continue;
+    }
+    out += c; i++;
+  }
+  return out;
+}
+
+function _c2sAnalyze(cypherIn) {
+  const q = String(cypherIn || '').trim().replace(/;\s*$/, '').trim();
+  if (!q) return { error: 'Write a Cypher query first.' };
+  const m = _c2sMask(q);
+  if (m.includes(';')) return { error: 'Only one Cypher statement is allowed (no semicolons).' };
+  const depth = new Array(q.length + 1).fill(0);
+  for (let i = 0, d = 0; i < q.length; i++) {
+    depth[i] = d;
+    const ch = m[i];
+    if (ch === '(' || ch === '[' || ch === '{') d++;
+    else if (ch === ')' || ch === ']' || ch === '}') d--;
+  }
+  const kws = [];
+  const re = /\b(RETURN|ORDER\s+BY|SKIP|LIMIT|UNION)\b/gi;
+  let mm;
+  while ((mm = re.exec(m))) if (depth[mm.index] === 0) kws.push({ k: mm[1].toUpperCase().replace(/\s+/g, ' '), i: mm.index, len: mm[0].length });
+  const hasUnion = kws.some(k => k.k === 'UNION');
+  const rets = kws.filter(k => k.k === 'RETURN');
+  if (!rets.length) return { error: 'The query has no RETURN clause. End it with RETURN r.RelationID AS RelationID (relations) or RETURN n.NodeID AS NodeID (entities).' };
+  const ret = rets[rets.length - 1];
+  const itemsStart = ret.i + ret.len;
+  const after = kws.filter(k => k.i > itemsStart && k.k !== 'RETURN');
+  const itemsEnd = after.length ? after[0].i : q.length;
+
+  // items of the RETURN clause (top-level commas)
+  const items = [];
+  for (let i = itemsStart, cur = itemsStart, d = 0; i <= itemsEnd; i++) {
+    const ch = i < itemsEnd ? m[i] : ',';
+    if (ch === '(' || ch === '[' || ch === '{') d++;
+    else if (ch === ')' || ch === ']' || ch === '}') d--;
+    else if (ch === ',' && d === 0) { items.push(q.slice(cur, i).trim()); cur = i + 1; }
+  }
+  const parsed = items.map((t, idx) => {
+    if (idx === 0) t = t.replace(/^DISTINCT\s+/i, '');
+    const am = /^([\s\S]*?)\s+AS\s+`?(\w+)`?\s*$/i.exec(t);
+    const expr = (am ? am[1] : t).trim();
+    const alias = am ? am[2] : null;
+    const pm = /^`?\w+`?\s*\.\s*`?(RelationID|NodeID)`?$/i.exec(expr);
+    let kind = null;
+    if (pm) kind = /^relation/i.test(pm[1]) ? 'RelationID' : 'NodeID';
+    else if (alias && /^(RelationID|NodeID)$/i.test(alias)) kind = /^relation/i.test(alias) ? 'RelationID' : 'NodeID';
+    return { text: t, expr, alias, kind };
+  });
+  const explicit = parsed.find(p => p.kind);
+  if (explicit) return { explicit: true, kind: explicit.kind, column: explicit.alias || explicit.expr.replace(/\s+/g, ' ') };
+
+  // not explicit: find which returned variable is a relationship or a node
+  if (hasUnion) return { error: 'A query with UNION must return RelationID or NodeID explicitly in every part (RETURN r.RelationID AS RelationID).' };
+  if (parsed.some(p => p.expr === '*')) return { error: 'RETURN * cannot be corrected automatically. Write RETURN r.RelationID AS RelationID or RETURN n.NodeID AS NodeID.' };
+  const pre = m.slice(0, ret.i);
+  const rels = [], nodes = [];
+  parsed.forEach(p => {
+    const vm = /^`?(\w+)`?$/.exec(p.expr);
+    if (!vm) return;
+    const v = vm[1];
+    if (new RegExp('\\[\\s*`?' + v + '`?\\s*[:\\]*{|\\s]').test(pre)) rels.push(v);
+    else if (new RegExp('\\(\\s*`?' + v + '`?\\s*[:){\\s]').test(pre)) nodes.push(v);
+  });
+  if (!rels.length && !nodes.length) {
+    return { error: 'The RETURN clause does not return a relation or a node variable, so the ids cannot be added automatically. Write RETURN r.RelationID AS RelationID (relations) or RETURN n.NodeID AS NodeID (entities).' };
+  }
+  const kind = rels.length ? 'RelationID' : 'NodeID';
+  const variable = rels.length ? rels[0] : nodes[0];
+  // ORDER BY cannot follow RETURN DISTINCT of other columns: it is dropped, SKIP / LIMIT are kept
+  const keep = [];
+  let droppedOrder = false;
+  after.forEach((k, idx) => {
+    const end = idx + 1 < after.length ? after[idx + 1].i : q.length;
+    if (k.k === 'ORDER BY') droppedOrder = true; else keep.push(q.slice(k.i, end).trim());
+  });
+  const fixedCypher = q.slice(0, itemsStart).trimEnd() + ' DISTINCT ' + variable + '.' + kind + ' AS ' + kind + (keep.length ? '\n' + keep.join('\n') : '');
+  const others = parsed.map(p => p.text).filter(t => t !== variable);
+  return {
+    explicit: false, kind, variable, fixedCypher, column: kind,
+    originalReturn: parsed.map(p => p.text).join(', '),
+    note: (rels.length > 1 || (rels.length && nodes.length) ? 'More than one relation/node variable is returned; the ids of ' + variable + ' are used. ' : '') +
+          (others.length ? 'The other returned items (' + others.join(', ') + ') are dropped. ' : '') +
+          (droppedOrder ? 'ORDER BY is dropped. ' : '')
+  };
+}
+
+// Cypher2SQL history: one NDJSON line per run { date, cypher, sql, count } (cypher / sql base64, v:2), shared by the admins like the
+// SQL history. count = rows returned by the SQL query.
+const C2S_HISTORY_FILE = path.join(__dirname, 'cypher2sql_history.tsv');
+app.get('/api/cypher2sql/history', dbLimiter, authMiddleware, adminMiddleware, (req, res) => {
+  try {
+    if (!fs.existsSync(C2S_HISTORY_FILE)) return res.json({ rows: [] });
+    const dec = s => { try { return Buffer.from(String(s || ''), 'base64').toString('utf8'); } catch (_) { return ''; } };
+    const rows = fs.readFileSync(C2S_HISTORY_FILE, 'utf8').split('\n').filter(l => l.trim()).map(line => {
+      try {
+        const o = JSON.parse(line);
+        return { date: String(o.date || ''), cypher: dec(o.cypher), sql: dec(o.sql), count: Number.isFinite(Number(o.count)) ? Number(o.count) : 0 };
+      } catch (_) { return null; }
+    }).filter(Boolean);
+    res.json({ rows });
+  } catch (err) {
+    res.status(500).json({ error: safeError(err) });
+  }
+});
+app.post('/api/cypher2sql/history', dbLimiter, authMiddleware, adminMiddleware, (req, res) => {
+  const { cypher, sql, count } = req.body || {};
+  if (!cypher || !String(cypher).trim() || !sql || !String(sql).trim()) return res.status(400).json({ error: 'cypher and sql required' });
+  const enc = s => Buffer.from(String(s).slice(0, HISTORY_QUERY_MAX_CHARS)).toString('base64');   // base64: no raw user text reaches the file call
+  const entry = { date: new Date().toISOString(), cypher: enc(cypher), sql: enc(sql), v: 2, count: Number.isFinite(Number(count)) ? Number(count) : 0 };
+  try {
+    fs.appendFileSync(C2S_HISTORY_FILE, JSON.stringify(entry) + '\n', 'utf8');
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: safeError(err) });
+  }
+});
+
+app.post('/api/cypher2sql/analyze', dbLimiter, authMiddleware, adminMiddleware, (req, res) => {
+  res.json(_c2sAnalyze((req.body || {}).cypher));
+});
+
+function _c2sIds(value, out) {
+  if (value == null) return;
+  if (Array.isArray(value)) { value.forEach(v => _c2sIds(v, out)); return; }
+  if (neo4j.isInt(value)) { out.add(value.toString()); return; }
+  if (typeof value === 'number') { if (Number.isFinite(value)) out.add(String(Math.trunc(value))); return; }
+  if (typeof value === 'string' && /^-?\d+$/.test(value.trim())) out.add(value.trim());
+}
+
+app.post('/api/cypher2sql/run', dbLimiter, authMiddleware, adminMiddleware, async (req, res) => {
+  const { cypher, sql: sqlIn } = req.body || {};
+  const an = _c2sAnalyze(cypher);
+  if (an.error) return res.status(400).json({ error: an.error });
+  if (!an.explicit) return res.status(400).json({ error: 'The Cypher query does not return RelationID or NodeID explicitly. Accept the automatic correction first.', fixedCypher: an.fixedCypher });
+  if (typeof sqlIn !== 'string' || !sqlIn.trim()) return res.status(400).json({ error: 'Write the SQL query first.' });
+
+  // ── the SQL query: the {RelationIDs} / {NodeIDs} placeholder becomes the list of ids from Neo4j ($1)
+  let sql = sqlIn.replace(/;\s*$/, '');
+  const used = new Set();
+  const PLACE = /\{\s*(RelationIDs?|NodeIDs?)\s*\}/gi;
+  let pm;
+  while ((pm = PLACE.exec(sql))) used.add(/^relation/i.test(pm[1]) ? 'RelationID' : 'NodeID');
+  if (!used.size) return res.status(400).json({ error: 'The SQL query must use {' + an.kind + 's} for the ids from Neo4j, for example: WHERE id IN {' + an.kind + 's}' });
+  if (used.size > 1 || !used.has(an.kind)) {
+    return res.status(400).json({ error: 'The Cypher query returns ' + an.kind + ', so the SQL query must use {' + an.kind + 's} (and not {' + (an.kind === 'RelationID' ? 'NodeIDs' : 'RelationIDs') + '}).' });
+  }
+  sql = sql.replace(PLACE, () => '(SELECT unnest($1::bigint[]))');   // a function: in a plain string "$1" would mean the matched group
+  // same read-only rules as the SQL editor
+  const forChecks = sql.replace(/'(?:[^']|'')*'/g, m => 'x'.repeat(m.length));
+  const head = forChecks.trim().toUpperCase();
+  if (!head.startsWith('SELECT') && !head.startsWith('WITH')) return res.status(400).json({ error: 'The SQL query must be a SELECT (or WITH ... SELECT).' });
+  if (forChecks.includes(';')) return res.status(400).json({ error: 'Semicolons are not permitted' });
+  if (/--|\/\*/.test(forChecks)) return res.status(400).json({ error: 'SQL comments are not permitted' });
+  if (/(INSERT|UPDATE|DELETE|DROP|TRUNCATE|ALTER|CREATE|GRANT|REVOKE|EXECUTE|COPY)/i.test(forChecks)) return res.status(400).json({ error: 'Write operations are not permitted' });
+
+  // ── the work runs as a background job; the browser polls /api/cypher2sql/progress (ids found so far, time in each step)
+  const prev = _c2sJobs.get(req.user.username);
+  if (prev && (prev.phase === 'cypher' || prev.phase === 'sql')) return res.status(409).json({ error: 'A Cypher2SQL query is still running. Stop it or wait for it to finish.' });
+  const job = { id: _crypto.randomUUID(), user: req.user.username, kind: an.kind, phase: 'cypher', startedAt: Date.now(), phaseStartedAt: Date.now(),
+                records: 0, idCount: 0, cypherMs: 0, result: null, error: null, pid: null, cancelled: false };
+  _c2sJobs.set(job.user, job);
+  setTimeout(() => { if (_c2sJobs.get(job.user) === job) _c2sJobs.delete(job.user); }, 60 * 60 * 1000).unref();
+  res.json({ jobId: job.id });
+
+  (async () => {
+    const ids = new Set();
+    const session = req.neo4j.driver.session({ database: req.neo4j.database, fetchSize: 50000 });
+    try {
+      await session.executeRead(tx => new Promise((resolve, reject) => {
+        const r = tx.run(String(cypher).trim().replace(/;\s*$/, ''));
+        let col = null;
+        r.subscribe({
+          onKeys: keys => {
+            col = keys.find(k => k === an.column) || keys.find(k => /^(RelationID|NodeID)$/i.test(k)) || keys.find(k => /\.(RelationID|NodeID)$/i.test(k)) || (keys.length === 1 ? keys[0] : null);
+            if (!col) reject(new Error('Could not find the ' + an.kind + ' column in the Cypher result.'));
+          },
+          onNext: rec => {
+            if (!col) return;
+            job.records++;
+            _c2sIds(rec.get(col), ids);
+            job.idCount = ids.size;
+            if (ids.size > C2S_MAX_IDS) reject(new Error('The Cypher query returns more than ' + C2S_MAX_IDS.toLocaleString() + ' ids. Narrow it down.'));
+          },
+          onCompleted: () => resolve(),
+          onError: reject
+        });
+      }));
+    } catch (err) {
+      job.phase = 'error'; job.error = 'Cypher: ' + (err && err.message ? safeError(err) : String(err));
+      return;
+    } finally {
+      await session.close();
+    }
+    job.cypherMs = Date.now() - job.startedAt;
+    job.idCount = ids.size;
+    if (!ids.size) { job.phase = 'done'; job.result = { idKind: an.kind, idCount: 0, fields: [], rows: [], rowCount: 0, cypherMs: job.cypherMs, sqlMs: 0, message: 'The Cypher query returned no ' + an.kind + ' values.' }; return; }
+
+    // ── Postgres (read-only transaction)
+    job.phase = 'sql'; job.phaseStartedAt = Date.now();
+    const qSchema = req.pg.schema ? '"' + String(req.pg.schema).replace(/"/g, '""') + '"' : null;
+    const client = await req.pg.pool.connect();
+    try {
+      job.pid = client.processID;
+      await client.query('BEGIN READ ONLY');
+      if (qSchema) await client.query('SET LOCAL search_path TO ' + qSchema + ', public');
+      await client.query("SET LOCAL statement_timeout = '600s'");
+      const r = await client.query({ text: sql, values: [Array.from(ids)], rowMode: 'array' });
+      await client.query('COMMIT');
+      job.phase = 'done';
+      job.result = {
+        idKind: an.kind, idCount: ids.size, fields: r.fields.map(f => f.name),
+        rows: r.rows.slice(0, C2S_MAX_ROWS), rowCount: r.rows.length, truncated: r.rows.length > C2S_MAX_ROWS,
+        cypherMs: job.cypherMs, sqlMs: Date.now() - job.phaseStartedAt
+      };
+    } catch (err) {
+      try { await client.query('ROLLBACK'); } catch (_) {}
+      job.phase = 'error';
+      job.error = job.cancelled ? 'Stopped.' : 'SQL: ' + err.message;
+    } finally {
+      job.pid = null;
+      client.release();
+    }
+  })().catch(err => { job.phase = 'error'; job.error = String(err && err.message || err); });
+});
+
+// progress of the running / last job of this user
+app.get('/api/cypher2sql/progress', dbLimiter, authMiddleware, adminMiddleware, (req, res) => {
+  const job = _c2sJobs.get(req.user.username);
+  if (!job || job.id !== String(req.query.id || '')) return res.status(404).json({ error: 'No such Cypher2SQL job (the server may have been restarted).' });
+  const now = Date.now();
+  res.json({
+    phase: job.phase, kind: job.kind, records: job.records, idCount: job.idCount,
+    elapsedMs: now - job.startedAt, phaseMs: now - job.phaseStartedAt, cypherMs: job.cypherMs,
+    error: job.error, result: job.phase === 'done' ? job.result : null
+  });
+});
+
+// Stop: cancels the Postgres query (pg_cancel_backend); a Cypher query still running in Neo4j is abandoned when it ends
+app.post('/api/cypher2sql/cancel', dbLimiter, authMiddleware, adminMiddleware, async (req, res) => {
+  const job = _c2sJobs.get(req.user.username);
+  if (!job || (job.phase !== 'cypher' && job.phase !== 'sql')) return res.json({ ok: true });
+  job.cancelled = true;
+  if (job.phase === 'sql' && job.pid) {
+    try { await req.pg.pool.query('SELECT pg_cancel_backend($1)', [job.pid]); } catch (_) {}
+  }
+  if (job.phase === 'cypher') { job.phase = 'error'; job.error = 'Stopped.'; }
+  res.json({ ok: true });
 });
 
 // ─── Cypher syntax lint via EXPLAIN ──────────────────────────────────────────
@@ -7023,6 +7303,7 @@ app.get('/api/curate/progress', dbLimiter, authMiddleware, (req, res) => {
 const NODE_CITATION_RUNNER = path.join(__dirname, 'node_citation_runner.py');
 const NODE_CITATION_SKIP = new Set(['is_a', 'part_of', 'derivative_of']);
 const _userNodeCitationJobs = new Map();   // username -> job
+const NODE_CITATION_LOG_DIR = path.join(LOGS_DIR, 'node_citation_logs');   // one log file per run, like logs/curation_logs
 
 app.get('/api/node-citation/reltypes', dbLimiter, authMiddleware, async (req, res) => {
   if (req.user.role !== 'admin') return res.status(403).json({ error: 'Admin only' });
@@ -7050,8 +7331,15 @@ app.post('/api/node-citation/start', dbLimiter, authMiddleware, async (req, res)
     const apiConfig = _buildImportApiConfig(username);
 
     const job = { running: true, done: false, error: null, stopped: false, cancelRequested: false, startedAt: Date.now(),
-                  detail: '', relTypes, messages: [], base: 0, child: null };
+                  detail: '', relTypes, messages: [], base: 0, child: null, logPath: null };
+    try {   // every message of the run is also written, time-stamped, to this file (see _pushCurateMsg)
+      fs.mkdirSync(NODE_CITATION_LOG_DIR, { recursive: true });
+      const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14);
+      job.logPath = path.join(NODE_CITATION_LOG_DIR, `node_citation_${username.replace(/[^A-Za-z0-9_-]/g, '_')}_${stamp}.log`);
+      fs.writeFileSync(job.logPath, '');
+    } catch (e) { job.logPath = null; console.warn('[node-citation] cannot create log file:', e.message); }
     _userNodeCitationJobs.set(username, job);
+    if (job.logPath) _pushCurateMsg(job, `Log file: ${job.logPath}`);
     _pushCurateMsg(job, `Node citation count for ${relTypes.length} relation type(s): ${relTypes.join(', ')}`);
 
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nodecitjob-'));
@@ -7078,12 +7366,13 @@ app.post('/api/node-citation/start', dbLimiter, authMiddleware, async (req, res)
     child.stdout.on('data', feeder());
     child.stderr.on('data', feeder());
     const finish = () => { job.running = false; job.done = true; job.child = null; job.finishedAt = Date.now(); job.totalMs = job.finishedAt - job.startedAt; };
-    child.on('error', (err) => { cleanup(); job.error = 'Could not start Python (' + PYTHON_CMD + '): ' + err.message; finish(); });
+    child.on('error', (err) => { cleanup(); job.error = 'Could not start Python (' + PYTHON_CMD + '): ' + err.message; _pushCurateMsg(job, job.error); finish(); });
     child.on('close', (code) => {
       cleanup();
       if (job.cancelRequested) { job.stopped = true; _pushCurateMsg(job, '\x1b[93mStopped by the user.\x1b[0m'); }
-      else if (code !== 0) job.error = 'Node citation count exited with code ' + code + ' — see the messages above.';
+      else if (code !== 0) { job.error = 'Node citation count exited with code ' + code + ' — see the messages above.'; _pushCurateMsg(job, job.error); }
       finish();
+      _pushCurateMsg(job, '\x1b[94mTotal elapsed time: ' + _fmtDuration(job.totalMs) + '\x1b[0m');
     });
     res.json({ started: true });
   } catch (e) {
@@ -7372,7 +7661,8 @@ app.post('/api/curation/write-relation', dbLimiter, authMiddleware, async (req, 
             const ph      = vals.map((_, i) => `$${i + 1}`).join(', ');
             await client.query(
               `INSERT INTO ${req.pg.schema}.reference (${allCols.map(c => `"${c}"`).join(', ')})
-               VALUES (${ph})`,
+               VALUES (${ph})
+               ON CONFLICT DO NOTHING`,   // a row that is already there (same key) is skipped, it must not roll back all the others
               vals
             );
           }
@@ -7380,7 +7670,7 @@ app.post('/api/curation/write-relation', dbLimiter, authMiddleware, async (req, 
         await client.query('COMMIT');
       } catch (pgErr) {
         await client.query('ROLLBACK');
-        console.error('Reference write error:', pgErr.message);
+        console.error('Reference write error:', pgErr.message, pgErr.detail || '', pgErr.constraint ? '(constraint ' + pgErr.constraint + ')' : '');
         // Neo4j write succeeded — don't abort the whole response
       } finally { client.release(); }
     }
