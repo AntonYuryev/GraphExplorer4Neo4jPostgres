@@ -35,7 +35,7 @@ def run(APIconfig: dict, rel_types: list):
         records, _ = neo4j.run_cypher(cypher, {'request_name': f'{rel_type}_nodeids'})
         node_ids = [r['id'] for r in records]
         print(f'{rel_type}: {len(node_ids)} nodes have {rel_type} relations', flush=True)
-        updated = neo4j.node_citation_count(node_ids, rel_type, chunk_size=1000) if node_ids else 0
+        updated = neo4j.node_citation_count(node_ids, rel_type, chunk_size=5000) if node_ids else 0
         minutes = (time.time() - start) / 60
         report.append((rel_type, updated, minutes))
         print(f'\033[94m{rel_type}: {updated} nodes updated in {minutes:.1f} min\033[0m', flush=True)
