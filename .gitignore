@@ -37,6 +37,7 @@ __pycache__/
 cypher_history.tsv
 sql_history.tsv
 cypher2sql_history.tsv
+sql2cypher_history.tsv
 
 # Per-user Pathway Collection Search indexes — derived/rebuildable from each
 # user's own local directory (via Settings → Pathway Collection → Index),
