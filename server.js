@@ -3789,6 +3789,7 @@ function _c2sIds(value, out) {
 
 app.post('/api/cypher2sql/run', dbLimiter, authMiddleware, adminMiddleware, async (req, res) => {
   const { cypher, sql: sqlIn } = req.body || {};
+  const timeoutMin = Math.min(Math.max(Math.round(Number(req.body && req.body.timeoutMin) || 10), 1), 720);   // minutes, 1..720, default 10
   const an = _c2sAnalyze(cypher);
   if (an.error) return res.status(400).json({ error: an.error });
   if (!an.explicit) return res.status(400).json({ error: 'The Cypher query does not return RelationID or NodeID explicitly. Accept the automatic correction first.', fixedCypher: an.fixedCypher });
@@ -3863,7 +3864,7 @@ app.post('/api/cypher2sql/run', dbLimiter, authMiddleware, adminMiddleware, asyn
       job.pid = client.processID;
       await client.query('BEGIN READ ONLY');
       if (qSchema) await client.query('SET LOCAL search_path TO ' + qSchema + ', public');
-      await client.query("SET LOCAL statement_timeout = '600s'");
+      await client.query("SET LOCAL statement_timeout = '" + (timeoutMin * 60) + "s'");
       const r = await client.query({ text: sql, values: [Array.from(ids)], rowMode: 'array' });
       await client.query('COMMIT');
       job.phase = 'done';
