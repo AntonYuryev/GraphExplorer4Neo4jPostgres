@@ -2805,13 +2805,53 @@ app.post('/api/settings/my-llm', dbLimiter, authMiddleware, (req, res) => {
 });
 
 // ─── Neo4j query ─────────────────────────────────────────────────────────────
+// ─── SQL2Cypher ids as query parameters ───────────────────────────────────────
+// SQL2Cypher loads the ids found by the SQL query (can be millions) into the graph WITHOUT pasting them into the Cypher text:
+// the browser stores them once on the server (POST /api/sql2cypher/stash-ids), the Cypher text refers to them as
+// $s2cNodeIDs / $s2cRelationIDs, and every route that runs the editor's query (graph/query, export/csv-query, count-query, lint)
+// passes the stored lists as parameters. One list pair per user; it is dropped after 6 hours or when the server restarts.
+const _s2cStash = new Map();   // username -> { nodeIDs?, relationIDs?, timer }
+function s2cParamsFor(req, query) {
+  const usesN = /\$s2cNodeIDs\b/.test(query), usesR = /\$s2cRelationIDs\b/.test(query);
+  if (!usesN && !usesR) return undefined;
+  const st = _s2cStash.get(req.user.username);
+  if ((usesN && !(st && st.nodeIDs)) || (usesR && !(st && st.relationIDs))) {
+    throw new Error('The SQL2Cypher ids of this query are no longer stored on the server (restart or time-out). Run SQL2Cypher again.');
+  }
+  const params = {};
+  if (usesN) params.s2cNodeIDs = st.nodeIDs;
+  if (usesR) params.s2cRelationIDs = st.relationIDs;
+  return params;
+}
+app.post('/api/sql2cypher/stash-ids', dbLimiter, authMiddleware, (req, res) => {
+  if (req.user.role !== 'admin') return res.status(403).json({ error: 'Admin only' });
+  const { nodeIds, relationIds } = req.body || {};
+  const conv = (a) => {
+    if (a === undefined || a === null) return undefined;
+    if (!Array.isArray(a)) throw new Error('ids must be arrays');
+    if (a.length > 2000000) throw new Error('Too many ids (max 2,000,000)');
+    return a.map(v => { const t = String(v); if (!/^-?\d+$/.test(t)) throw new Error('ids must be integers'); return neo4j.int(t); });
+  };
+  try {
+    const entry = { nodeIDs: conv(nodeIds), relationIDs: conv(relationIds) };
+    const old = _s2cStash.get(req.user.username);
+    if (old && old.timer) clearTimeout(old.timer);
+    entry.timer = setTimeout(() => { if (_s2cStash.get(req.user.username) === entry) _s2cStash.delete(req.user.username); }, 6 * 3600 * 1000);
+    entry.timer.unref();
+    _s2cStash.set(req.user.username, entry);
+    res.json({ ok: true, nodes: entry.nodeIDs ? entry.nodeIDs.length : 0, relations: entry.relationIDs ? entry.relationIDs.length : 0 });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
 app.post('/api/graph/query', dbLimiter, authMiddleware, async (req, res) => {
   const { query } = req.body || {};
   if (!query || !query.trim()) return res.status(400).json({ error: 'Cypher query is required' });
 
   const session = req.neo4j.driver.session({ database: req.neo4j.database });
   try {
-    const result = await session.run(query);
+    const result = await session.run(query, s2cParamsFor(req, query));
     const nodesMap = new Map();
     const edgesMap = new Map();
 
@@ -2871,7 +2911,7 @@ app.post('/api/export/csv-query', dbLimiter, authMiddleware, async (req, res) =>
 
   const session = req.neo4j.driver.session({ database: req.neo4j.database, fetchSize: 50000 });
   try {
-    const result = await session.run(query);
+    const result = await session.run(query, s2cParamsFor(req, query));
     const nodesMap = new Map();
     const edgesMap = new Map();
 
@@ -3775,6 +3815,37 @@ app.post('/api/cypher2sql/history', dbLimiter, authMiddleware, adminMiddleware, 
   }
 });
 
+// SQL2Cypher history: one NDJSON line per run { date, sql, cypher, count } (sql / cypher base64, v:2), shared by the admins like the
+// Cypher2SQL history. cypher is empty when only the SQL query was used. count = rows returned by the SQL query.
+const S2C_HISTORY_FILE = path.join(__dirname, 'sql2cypher_history.tsv');
+app.get('/api/sql2cypher/history', dbLimiter, authMiddleware, adminMiddleware, (req, res) => {
+  try {
+    if (!fs.existsSync(S2C_HISTORY_FILE)) return res.json({ rows: [] });
+    const dec = s => { try { return Buffer.from(String(s || ''), 'base64').toString('utf8'); } catch (_) { return ''; } };
+    const rows = fs.readFileSync(S2C_HISTORY_FILE, 'utf8').split('\n').filter(l => l.trim()).map(line => {
+      try {
+        const o = JSON.parse(line);
+        return { date: String(o.date || ''), sql: dec(o.sql), cypher: dec(o.cypher), count: Number.isFinite(Number(o.count)) ? Number(o.count) : 0 };
+      } catch (_) { return null; }
+    }).filter(Boolean);
+    res.json({ rows });
+  } catch (err) {
+    res.status(500).json({ error: safeError(err) });
+  }
+});
+app.post('/api/sql2cypher/history', dbLimiter, authMiddleware, adminMiddleware, (req, res) => {
+  const { sql, cypher, count } = req.body || {};
+  if (!sql || !String(sql).trim()) return res.status(400).json({ error: 'sql required' });
+  const enc = s => Buffer.from(String(s || '').slice(0, HISTORY_QUERY_MAX_CHARS)).toString('base64');   // base64: no raw user text reaches the file call
+  const entry = { date: new Date().toISOString(), sql: enc(sql), cypher: enc(cypher), v: 2, count: Number.isFinite(Number(count)) ? Number(count) : 0 };
+  try {
+    fs.appendFileSync(S2C_HISTORY_FILE, JSON.stringify(entry) + '\n', 'utf8');
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: safeError(err) });
+  }
+});
+
 app.post('/api/cypher2sql/analyze', dbLimiter, authMiddleware, adminMiddleware, (req, res) => {
   res.json(_c2sAnalyze((req.body || {}).cypher));
 });
@@ -3868,8 +3939,10 @@ app.post('/api/cypher2sql/run', dbLimiter, authMiddleware, adminMiddleware, asyn
       const r = await client.query({ text: sql, values: [Array.from(ids)], rowMode: 'array' });
       await client.query('COMMIT');
       job.phase = 'done';
+      job.allRows = r.rows;   // ALL rows stay on the server for the CSV download (the browser gets only the first C2S_MAX_ROWS)
+      job.csvToken = _crypto.randomUUID();   // unguessable: lets a plain link download the file (a link cannot send the login header)
       job.result = {
-        idKind: an.kind, idCount: ids.size, fields: r.fields.map(f => f.name),
+        idKind: an.kind, idCount: ids.size, csvToken: job.csvToken, fields: r.fields.map(f => f.name),
         rows: r.rows.slice(0, C2S_MAX_ROWS), rowCount: r.rows.length, truncated: r.rows.length > C2S_MAX_ROWS,
         cypherMs: job.cypherMs, sqlMs: Date.now() - job.phaseStartedAt
       };
@@ -3896,6 +3969,32 @@ app.get('/api/cypher2sql/progress', dbLimiter, authMiddleware, adminMiddleware, 
   });
 });
 
+// Download CSV: ALL rows of the finished job (not only the C2S_MAX_ROWS shown on screen), streamed in chunks
+app.get('/api/cypher2sql/csv', dbLimiter, (req, res) => {
+  // No login header here: the link of the Download CSV button is a plain navigation (a fetch + blob download is blocked by Chrome as an
+  // "automatic download"). The one-time-looking token is a random UUID known only to the browser that ran the query; it dies with the job.
+  const token = String(req.query.t || '');
+  let job = null;
+  if (token) for (const j of _c2sJobs.values()) { if (j.csvToken === token) { job = j; break; } }
+  if (!job || job.phase !== 'done' || !job.allRows || !job.result) {
+    return res.status(404).type('text/plain').send('The result is no longer on the server (it is kept for 1 hour and lost when the server restarts). Run the query again.');
+  }
+  res.setHeader('Cache-Control', 'no-store');
+  const cell = v => {
+    if (v === null || v === undefined) return '';
+    const t = v instanceof Date ? v.toISOString() : (typeof v === 'object' ? JSON.stringify(v) : String(v));
+    return /[",\n\r]/.test(t) ? '"' + t.replace(/"/g, '""') + '"' : t;
+  };
+  res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+  res.setHeader('Content-Disposition', 'attachment; filename="cypher2sql.csv"');
+  res.write('\uFEFF' + job.result.fields.map(cell).join(',') + '\r\n');   // BOM: Excel reads the file as UTF-8
+  const rows = job.allRows;
+  for (let i = 0; i < rows.length; i += 5000) {
+    res.write(rows.slice(i, i + 5000).map(r => r.map(cell).join(',')).join('\r\n') + '\r\n');
+  }
+  res.end();
+});
+
 // Stop: cancels the Postgres query (pg_cancel_backend); a Cypher query still running in Neo4j is abandoned when it ends
 app.post('/api/cypher2sql/cancel', dbLimiter, authMiddleware, adminMiddleware, async (req, res) => {
   const job = _c2sJobs.get(req.user.username);
@@ -3917,7 +4016,7 @@ app.post('/api/graph/lint', dbLimiter, authMiddleware, async (req, res) => {
 
   const session = req.neo4j.driver.session({ database: req.neo4j.database });
   try {
-    await session.run('EXPLAIN ' + query);
+    await session.run('EXPLAIN ' + query, s2cParamsFor(req, query));
     res.json({ ok: true });
   } catch (err) {
     const msg = err.message || '';
@@ -4611,7 +4710,7 @@ app.post('/api/graph/count-query', dbLimiter, authMiddleware, async (req, res) =
   try {
     let edgeCount = 0;
     for (const cq of countQueries) {
-      const result = await session.run(cq);
+      const result = await session.run(cq, s2cParamsFor(req, query));
       if (result.records.length > 0) {
         const val = result.records[0].get('edgeCount');
         // Neo4j returns integers as neo4j.Integer objects
