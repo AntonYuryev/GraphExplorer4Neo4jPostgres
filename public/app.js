@@ -27389,7 +27389,7 @@ async function runCypher2Sql() {
       cypher = an.fixedCypher; cyEl.value = cypher;
     }
     _c2sStatus('Running the Cypher query on Neo4j, then the SQL query on Postgres\u2026');
-    var job = await api('/api/cypher2sql/run', { cypher: cypher, sql: sql });
+    var job = await api('/api/cypher2sql/run', { cypher: cypher, sql: sql, timeoutMin: parseInt((document.getElementById('c2s-timeout')||{}).value, 10) || 10 });
     _c2sJobId = job.jobId;
     document.getElementById('c2s-stop-btn').style.display = '';
     var r = await _c2sPoll(job.jobId, an.kind);
