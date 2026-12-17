@@ -677,7 +677,7 @@
         The braces are replaced by the distinct ids from Neo4j (list values are flattened). Use <code style="background:#1a1f33;padding:1px 5px;border-radius:3px;color:#8899cc">{RelationIDs}</code> for the tables
         <code style="background:#1a1f33;padding:1px 5px;border-radius:3px;color:#8899cc">reference</code>, <code style="background:#1a1f33;padding:1px 5px;border-radius:3px;color:#8899cc">control</code> (their <code style="background:#1a1f33;padding:1px 5px;border-radius:3px;color:#8899cc">id</code> is the RelationID) and <code style="background:#1a1f33;padding:1px 5px;border-radius:3px;color:#8899cc">{NodeIDs}</code> for <code style="background:#1a1f33;padding:1px 5px;border-radius:3px;color:#8899cc">node</code>.<br>
         Example: <code style="background:#1a1f33;padding:1px 5px;border-radius:3px;color:#8899cc">SELECT id, doi, pmid, msrc FROM reference WHERE id IN {RelationIDs}</code><br>
-        The SQL query is read-only (SELECT / WITH), one statement, no comments. Table names resolve to your schema.
+        The SQL query is read-only (SELECT / WITH, or EXPLAIN [ANALYZE] SELECT), one statement, no comments. Table names resolve to your schema.
       </div>
       <label style="font-size:12px;color:#c0c4d4">Cypher (Neo4j)</label>
       <div style="position:relative;margin:4px 0 4px">
@@ -687,7 +687,7 @@
       <div id="c2s-lint-panel" style="display:none;margin-bottom:8px"></div>
       <label style="font-size:12px;color:#c0c4d4">SQL (Postgres) &mdash; the ids from Neo4j are <code style="background:#1a1f33;padding:1px 5px;border-radius:3px;color:#8899cc">{RelationIDs}</code> or <code style="background:#1a1f33;padding:1px 5px;border-radius:3px;color:#8899cc">{NodeIDs}</code></label>
       <textarea id="c2s-sql" rows="6" spellcheck="false" placeholder="SELECT id, doi, pmid, msrc FROM reference WHERE id IN {RelationIDs}" style="width:100%;box-sizing:border-box;padding:8px 10px;background:#12151f;color:#e0e0e0;border:1px solid #3a4160;border-radius:6px;font-family:Consolas,monospace;font-size:13px;margin:4px 0 8px"></textarea>
-      <div style="font-size:12px;color:#c0c4d4;margin-bottom:4px">Max SQL run time: <input id="c2s-timeout" type="number" min="1" max="720" value="10" style="width:64px;padding:3px 6px;background:#12151f;color:#e0e0e0;border:1px solid #3a4160;border-radius:4px"> minutes <span style="color:#8a90a8">(1&ndash;720; a long query keeps a Postgres connection busy)</span></div>
+      <div style="font-size:12px;color:#c0c4d4;margin-bottom:4px">Max SQL run time: <input id="c2s-timeout" type="number" min="1" max="720" value="10" style="display:inline-block;width:64px;padding:3px 6px;background:#12151f;color:#e0e0e0;border:1px solid #3a4160;border-radius:4px"> minutes <span style="color:#8a90a8">(1&ndash;720; a long query keeps a Postgres connection busy)</span></div>
       <div id="c2s-status" style="min-height:18px;font-size:12px"></div>
       <div id="c2s-result" style="margin-top:8px"></div>
       <div class="modal-actions" style="margin-top:12px">
