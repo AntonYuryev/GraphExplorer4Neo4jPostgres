@@ -3809,7 +3809,7 @@ app.post('/api/cypher2sql/run', dbLimiter, authMiddleware, adminMiddleware, asyn
   // same read-only rules as the SQL editor
   const forChecks = sql.replace(/'(?:[^']|'')*'/g, m => 'x'.repeat(m.length));
   const head = forChecks.trim().toUpperCase();
-  if (!head.startsWith('SELECT') && !head.startsWith('WITH')) return res.status(400).json({ error: 'The SQL query must be a SELECT (or WITH ... SELECT).' });
+  if (!/^(SELECT|WITH)\b/.test(head) && !/^EXPLAIN\b(\s*\([^)]*\)|\s+(ANALYZE|VERBOSE|BUFFERS))*\s*(SELECT|WITH)\b/.test(head)) return res.status(400).json({ error: 'The SQL query must be a SELECT (or WITH ... SELECT), optionally preceded by EXPLAIN.' });
   if (forChecks.includes(';')) return res.status(400).json({ error: 'Semicolons are not permitted' });
   if (/--|\/\*/.test(forChecks)) return res.status(400).json({ error: 'SQL comments are not permitted' });
   if (/(INSERT|UPDATE|DELETE|DROP|TRUNCATE|ALTER|CREATE|GRANT|REVOKE|EXECUTE|COPY)/i.test(forChecks)) return res.status(400).json({ error: 'Write operations are not permitted' });
