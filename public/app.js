@@ -2922,7 +2922,7 @@ function showSankeyAsGraph() {
 // ─── Database → SQL2Cypher ────────────────────────────────────────────────────
 // A Postgres query on reference / node -> the Neo4j relations with RelationID = reference.id, or the nodes with
 // NodeID = node.id. The generated Cypher is put into the Cypher editor and run like any other query.
-var S2C_MAX_IDS = 10000;   // more ids than this would make the Cypher text unreasonably large
+var S2C_MAX_IDS = 2000000;   // ids sent to the server in one request body (limit 50 MB, about 22 bytes per id)
 
 function openSql2CypherDialog() {
   document.getElementById('s2c-modal').style.display = 'flex';
@@ -3014,12 +3014,19 @@ function _s2cIdColumns(sql, fields) {
   return out;
 }
 
+// \u25B6 Run. The SQL query runs, then
+//  * Cypher box empty:  the relations / nodes found by the SQL query are loaded into the graph;
+//  * Cypher box filled: that query runs, {NodeIDs} / {RelationIDs} standing for the node.id / reference.id values the SQL query found.
+// Either way ALL ids go to the server once and the query text refers to them as parameters ($s2cNodeIDs / $s2cRelationIDs): millions
+// of ids would make the query text unusable. The query is then run by the Cypher editor like any other query: a graph for fewer
+// than 1,000 edges, the export dialog for more, a table for values such as count(a).
 async function runSql2Cypher() {
   var sql = document.getElementById('s2c-input').value.trim();
   if (!sql) { _s2cStatus('Enter a SQL query.', 'error'); return; }
+  var cyText = document.getElementById('s2c-cypher').value.trim().replace(/;\s*$/, '');
   var btn = document.getElementById('s2c-run-btn');
   btn.disabled = true;
-  _s2cStatus('Running the SQL query…');
+  _s2cStatus('Running the SQL query\u2026');
   try {
     var data = await api('/api/sql-query', { sql: sql, asArrays: true });   // rows as arrays: two columns can both be called "id"
     var fields = data.fields || [];
@@ -3029,8 +3036,9 @@ async function runSql2Cypher() {
       return;
     }
     if (!data.rows || !data.rows.length) { _s2cStatus('The SQL query returned no rows.', 'error'); return; }
+    _s2cSaveHistory(sql, cyText, data.rows.length);
     if (idCols.some(function(c) { return !c.table; })) {
-      _s2cStatus('Cannot tell which "id" is reference.id and which is node.id — select them as reference.id / node.id from the reference or node table.', 'error');
+      _s2cStatus('Cannot tell which "id" is reference.id and which is node.id \u2014 select them as reference.id / node.id from the reference or node table.', 'error');
       return;
     }
 
@@ -3044,34 +3052,48 @@ async function runSql2Cypher() {
     });
     if (!idsOf.reference.length && !idsOf.node.length) { _s2cStatus('The "id" column holds no integer values.', 'error'); return; }
 
-    var note = '';
-    ['reference', 'node'].forEach(function(t) {
-      if (idsOf[t].length > S2C_MAX_IDS) { idsOf[t] = idsOf[t].slice(0, S2C_MAX_IDS); note = ' (only the first ' + S2C_MAX_IDS.toLocaleString() + ' ids of a table are used)'; }
-    });
+    if (cyText) {   // only the ids the Cypher query asks for are used
+      var usesNodes = /\{NodeIDs\}/.test(cyText), usesRels = /\{RelationIDs\}/.test(cyText);
+      if (!usesNodes && !usesRels) { _s2cStatus('The Cypher query must contain {NodeIDs} and/or {RelationIDs}.', 'error'); return; }
+      if (usesNodes && !idsOf.node.length) { _s2cStatus('The Cypher query uses {NodeIDs}, but the SQL query returned no node.id values.', 'error'); return; }
+      if (usesRels && !idsOf.reference.length) { _s2cStatus('The Cypher query uses {RelationIDs}, but the SQL query returned no reference.id values.', 'error'); return; }
+      if (!usesNodes) idsOf.node = [];
+      if (!usesRels) idsOf.reference = [];
+    }
     var nRel = idsOf.reference.length, nNode = idsOf.node.length;
     var found = [];
     if (nRel)  found.push(nRel.toLocaleString()  + (nRel  === 1 ? ' relation' : ' relations'));
     if (nNode) found.push(nNode.toLocaleString() + (nNode === 1 ? ' node' : ' nodes'));
     var foundTxt = found.join(' and ');
-    var go = await _s2cConfirm('SQL query found ' + foundTxt + note + '.  Do you want to proceed with cypher query?');
+    if (nRel + nNode > S2C_MAX_IDS) { _s2cStatus('Too many ids (' + (nRel + nNode).toLocaleString() + '; the limit is ' + S2C_MAX_IDS.toLocaleString() + '). Narrow the SQL query.', 'error'); return; }
+    var go = await _s2cConfirm('SQL query found ' + foundTxt + '.  Do you want to proceed with cypher query?');
     if (!go) { _s2cStatus('Cancelled. ' + foundTxt + ' found by the SQL query.'); return; }
 
-    // bare integers: RelationID / NodeID are integers in Neo4j, a quoted string would match nothing
-    var parts = [];
-    if (nRel) {
-      var rl = '[' + idsOf.reference.join(', ') + ']';
-      parts.push('MATCH (a)-[r]->(b)\nWHERE r.RelationID IN ' + rl + '\nRETURN a, r, b');
-      if (document.getElementById('s2c-lists').checked) {
-        // relations merged by Curate: their RelationID is a list holding the ids of the relations that were merged
-        parts.push('MATCH (a)-[r]->(b)\nWHERE r.RelationID IS :: LIST<INTEGER> AND any(x IN r.RelationID WHERE x IN ' + rl + ')\nRETURN a, r, b');
+    _s2cStatus('Sending ' + (nRel + nNode).toLocaleString() + ' ids to the server\u2026');
+    var stash = {};
+    if (nRel)  stash.relationIds = idsOf.reference;
+    if (nNode) stash.nodeIds = idsOf.node;
+    await api('/api/sql2cypher/stash-ids', stash);
+
+    var query;
+    if (cyText) {
+      query = cyText.replace(/\{NodeIDs\}/g, function() { return '$s2cNodeIDs'; }).replace(/\{RelationIDs\}/g, function() { return '$s2cRelationIDs'; });
+    } else {
+      var parts = [];
+      if (nRel) {
+        parts.push('MATCH (a)-[r]->(b)\nWHERE r.RelationID IN $s2cRelationIDs\nRETURN a, r, b');
+        if (document.getElementById('s2c-lists').checked) {
+          // relations merged by Curate: their RelationID is a list holding the ids of the relations that were merged
+          parts.push('MATCH (a)-[r]->(b)\nWHERE r.RelationID IS :: LIST<INTEGER> AND any(x IN r.RelationID WHERE x IN $s2cRelationIDs)\nRETURN a, r, b');
+        }
       }
+      if (nNode) {
+        parts.push('MATCH (a)\nWHERE a.NodeID IN $s2cNodeIDs\nOPTIONAL MATCH (a)-[r]-(b)\nWHERE b.NodeID IN $s2cNodeIDs\nRETURN a, r, b');
+      }
+      query = parts.join('\nUNION\n');
     }
-    if (nNode) {
-      var nl = '[' + idsOf.node.join(', ') + ']';
-      parts.push('MATCH (a)\nWHERE a.NodeID IN ' + nl + '\nOPTIONAL MATCH (a)-[r]-(b)\nWHERE b.NodeID IN ' + nl + '\nRETURN a, r, b');
-    }
-    setCypherQuery(parts.join('\nUNION\n'));
-    _s2cStatus(foundTxt + ' — loading from Neo4j…', 'ok');
+    setCypherQuery(query);
+    _s2cStatus(foundTxt + ' \u2014 running the Cypher query\u2026', 'ok');
     document.getElementById('s2c-modal').style.display = 'none';
     await runQuery(false);
   } catch (err) {
@@ -27396,11 +27418,11 @@ async function runCypher2Sql() {
     document.getElementById('c2s-stop-btn').style.display = 'none';
     if (!r) return;
     if (r.message) { _c2sStatus(r.message); return; }
-    _c2sLast = r;
+    _c2sLast = r; _c2sLast.jobId = job.jobId;
     api('/api/cypher2sql/history', { cypher: cypher, sql: sql, count: r.rowCount }).catch(function () {});   // fire and forget
     _c2sStatus(r.idCount.toLocaleString() + ' ' + r.idKind + ' values from Neo4j (' + (r.cypherMs / 1000).toFixed(1) + ' s) \u2192 ' +
       r.rowCount.toLocaleString() + ' row' + (r.rowCount === 1 ? '' : 's') + ' from Postgres (' + (r.sqlMs / 1000).toFixed(1) + ' s)' +
-      (r.truncated ? '; the first ' + r.rows.length.toLocaleString() + ' are shown' : ''), 'ok');
+      (r.truncated ? '; the first ' + r.rows.length.toLocaleString() + ' are shown (Download CSV saves all ' + r.rowCount.toLocaleString() + ')' : ''), 'ok');
     var html = '<div style="overflow:auto;max-height:320px;border:1px solid #2a3050;border-radius:6px"><table style="border-collapse:collapse;font-size:12px;width:100%"><thead><tr>';
     r.fields.forEach(function (f) { html += '<th style="position:sticky;top:0;background:#1a2040;color:#c0c4d4;text-align:left;padding:5px 8px;border-bottom:1px solid #2a3050">' + escHtml(f) + '</th>'; });
     html += '</tr></thead><tbody>';
@@ -27452,12 +27474,17 @@ async function _c2sPoll(jobId, kind) {
 async function stopCypher2Sql() {
   try { await api('/api/cypher2sql/cancel', {}); _c2sStatus('Stopping\u2026'); } catch (e) { _c2sStatus(e.message, 'error'); }
 }
+// Download CSV: ALL rows. The screen shows only the first rows; the complete result is kept on the server and downloaded by a plain link.
 function cypher2SqlDownloadCsv() {
   if (!_c2sLast) return;
-  var q = function (v) { var t = v == null ? '' : (typeof v === 'object' ? JSON.stringify(v) : String(v)); return /[",\n\r]/.test(t) ? '"' + t.replace(/"/g, '""') + '"' : t; };
-  var csv = [_c2sLast.fields.map(q).join(',')].concat(_c2sLast.rows.map(function (r) { return r.map(q).join(','); })).join('\r\n');
   var a = document.createElement('a');
-  a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8' }));
+  if (_c2sLast.csvToken) {
+    a.href = '/api/cypher2sql/csv?t=' + encodeURIComponent(_c2sLast.csvToken);
+  } else {   // no server copy: build the file from the rows on screen
+    var q = function (v) { var t = v == null ? '' : (typeof v === 'object' ? JSON.stringify(v) : String(v)); return /[",\n\r]/.test(t) ? '"' + t.replace(/"/g, '""') + '"' : t; };
+    var csv = [_c2sLast.fields.map(q).join(',')].concat(_c2sLast.rows.map(function (r) { return r.map(q).join(','); })).join('\r\n');
+    a.href = URL.createObjectURL(new Blob(['\uFEFF' + csv], { type: 'text/csv;charset=utf-8' }));
+  }
   a.download = 'cypher2sql.csv';
   document.body.appendChild(a); a.click(); a.remove();
 }
@@ -27628,3 +27655,144 @@ function _c2hRender() {
     tbody.appendChild(tr);
   });
 }
+
+// -- SQL2Cypher history (copy of the Cypher2SQL history: search, date range, latest-only, sort, scroll position, Reopen, Open in) --
+var _s2hRows = [], _s2hRange = 'all', _s2hSortField = 'date', _s2hSortDir = 'desc';
+var S2H_SCROLL_KEY = 'sql2cypher_history_scroll_v1';
+var _s2hSuppressSave = false, _s2hScrollAttached = false;
+
+function _s2hClose() {
+  _s2hSuppressSave = true;
+  document.getElementById('s2c-history-modal').style.display = 'none';
+  setTimeout(function () { _s2hSuppressSave = false; }, 150);
+}
+function _s2hSaveScroll(evt) {
+  if (_s2hSuppressSave) return;
+  var el = (evt && evt.target) || document.getElementById('s2h-scroll');
+  try { localStorage.setItem(S2H_SCROLL_KEY, String(el.scrollTop)); } catch (e) {}
+}
+function _s2hRestoreScroll() {
+  var saved = 0;
+  try { saved = parseInt(localStorage.getItem(S2H_SCROLL_KEY), 10) || 0; } catch (e) {}
+  requestAnimationFrame(function () { requestAnimationFrame(function () {
+    var el = document.getElementById('s2h-scroll'); if (el) el.scrollTop = saved;
+    _s2hSuppressSave = false;
+  }); });
+}
+async function openSql2CypherHistory() {
+  var modal = document.getElementById('s2c-history-modal'), status = document.getElementById('s2h-status');
+  _s2hSuppressSave = true;
+  document.getElementById('s2h-tbody').innerHTML = '';
+  document.getElementById('s2h-search').value = '';
+  document.getElementById('s2h-dedupe').checked = (localStorage.getItem('s2h-dedupe-pref') === 'true');
+  _s2hRange = 'all'; _s2hSortField = 'date'; _s2hSortDir = 'desc';
+  status.textContent = 'Loading\u2026';
+  modal.style.display = 'flex';
+  if (!_s2hScrollAttached) { document.getElementById('s2h-scroll').addEventListener('scroll', _s2hSaveScroll); _s2hScrollAttached = true; }
+  try {
+    var data = await api('/api/sql2cypher/history');
+    _s2hRows = (data.rows || []).map(function (r) {
+      var t = new Date(r.date).getTime();
+      return { date: r.date, cypher: r.cypher, sql: r.sql, count: r.count, _time: isNaN(t) ? 0 : t };
+    });
+    _s2hUpdateChips(); _s2hUpdateSortHeaders(); _s2hRender(); _s2hRestoreScroll();
+  } catch (e) {
+    status.textContent = 'Error loading history: ' + e.message;
+    _s2hSuppressSave = false;
+  }
+}
+function _s2hSetRange(r) { _s2hRange = r; _s2hUpdateChips(); _s2hRender(); }
+function _s2hUpdateChips() {
+  document.querySelectorAll('#s2h-date-chips .ch-chip').forEach(function (b) { b.classList.toggle('active', b.getAttribute('data-range') === _s2hRange); });
+}
+function _s2hSetSort(f) {
+  if (_s2hSortField === f) _s2hSortDir = _s2hSortDir === 'asc' ? 'desc' : 'asc'; else { _s2hSortField = f; _s2hSortDir = 'desc'; }
+  _s2hUpdateSortHeaders(); _s2hRender();
+}
+function _s2hUpdateSortHeaders() {
+  var arrow = _s2hSortDir === 'asc' ? ' \u25B2' : ' \u25BC';
+  document.getElementById('s2h-th-date').textContent  = 'Date' + (_s2hSortField === 'date' ? arrow : '');
+  document.getElementById('s2h-th-count').textContent = '# rows' + (_s2hSortField === 'count' ? arrow : '');
+}
+function _s2hRender() {
+  var status = document.getElementById('s2h-status'), tbody = document.getElementById('s2h-tbody');
+  var search = (document.getElementById('s2h-search').value || '').trim().toLowerCase();
+  var dedupe = document.getElementById('s2h-dedupe').checked;
+  localStorage.setItem('s2h-dedupe-pref', dedupe ? 'true' : 'false');
+  var rows = _s2hRows, total = rows.length;
+  if (_s2hRange !== 'all') {
+    var cutoff;
+    if (_s2hRange === 'today') { var d0 = new Date(); d0.setHours(0, 0, 0, 0); cutoff = d0.getTime(); }
+    else if (_s2hRange === '7d') cutoff = Date.now() - 7 * 24 * 3600 * 1000;
+    else if (_s2hRange === '30d') cutoff = Date.now() - 30 * 24 * 3600 * 1000;
+    if (cutoff !== undefined) rows = rows.filter(function (r) { return r._time >= cutoff; });
+  }
+  if (search) rows = rows.filter(function (r) { return ((r.cypher || '') + '\n' + (r.sql || '')).toLowerCase().indexOf(search) !== -1; });
+  if (dedupe) {
+    var latest = {};
+    rows.forEach(function (r) { var k = r.cypher + '\u0000' + r.sql; if (!latest[k] || r._time > latest[k]._time) latest[k] = r; });
+    rows = Object.keys(latest).map(function (k) { return latest[k]; });
+  }
+  var shown = rows.length;
+  rows = rows.slice().sort(function (a, b) {
+    var av = _s2hSortField === 'count' ? (Number(a.count) || 0) : a._time, bv = _s2hSortField === 'count' ? (Number(b.count) || 0) : b._time;
+    return _s2hSortDir === 'asc' ? av - bv : bv - av;
+  });
+  status.textContent = total === 0 ? 'No history yet.' :
+    'Showing ' + shown.toLocaleString() + ' of ' + total.toLocaleString() + ' quer' + (total === 1 ? 'y' : 'ies') + (shown === 0 ? ' \u2014 no matches.' : '');
+  tbody.innerHTML = '';
+  var cell = function (extra) { var td = document.createElement('td'); td.style.cssText = 'padding:5px 10px;border-bottom:1px solid #2a3050;vertical-align:top;' + (extra || ''); return td; };
+  rows.forEach(function (r) {
+    var tr = document.createElement('tr');
+    var dt; try { dt = new Date(r.date).toLocaleString(); } catch (e) { dt = r.date; }
+    var tdDate = cell('white-space:nowrap;color:#a0aec0;font-size:12px'); tdDate.textContent = dt;
+    var tdCount = cell('white-space:nowrap;text-align:right;color:#7ee8a2;font-size:12px'); tdCount.textContent = typeof r.count === 'number' ? r.count.toLocaleString() : r.count;
+    var load = function () { _s2hClose(); _s2cLoad(r.sql, r.cypher); };
+    var mk = function (txt) {
+      var td = cell('font-family:monospace;font-size:12px;word-break:break-all;cursor:pointer;color:#e2e8f0;max-width:340px');
+      td.innerHTML = _chHighlight(txt, search);
+      td.title = 'Click to load the SQL and Cypher into SQL2Cypher';
+      td.addEventListener('click', load);
+      return td;
+    };
+    var tdReopen = cell('white-space:nowrap;text-align:center;padding:5px 6px');
+    var rb = document.createElement('button');
+    rb.textContent = 'Reopen'; rb.title = 'Load the SQL and Cypher into SQL2Cypher';
+    rb.style.cssText = 'background:#252a40;border:1px solid #3a4060;border-radius:5px;color:#a0b0d0;font-size:12px;padding:3px 9px;cursor:pointer';
+    rb.addEventListener('click', load);
+    tdReopen.appendChild(rb);
+    var tdOpen = cell('white-space:nowrap;text-align:center');
+    var sel = document.createElement('select');
+    sel.style.cssText = 'background:#1a1f35;border:1px solid #3a4060;border-radius:5px;color:#c8d0e8;font-size:12px;padding:3px 8px;cursor:pointer;outline:none';
+    [['s2c', 'SQL2Cypher'], ['sql', 'SQL editor (SQL)']].forEach(function (o) {
+      var op = document.createElement('option'); op.value = o[0]; op.textContent = o[1]; sel.appendChild(op);
+    });
+    sel.addEventListener('change', function () {
+      var dest = sel.value;
+      _s2hClose();
+      if (dest === 'sql') {
+        openSqlDialog();
+        var sa = document.getElementById('sql-input'); if (sa) sa.value = r.sql;
+      } else _s2cLoad(r.sql, r.cypher);
+      setTimeout(function () { sel.value = 's2c'; }, 300);
+    });
+    tdOpen.appendChild(sel);
+    tr.appendChild(tdDate); tr.appendChild(tdCount); tr.appendChild(mk(r.sql)); tr.appendChild(mk(r.cypher)); tr.appendChild(tdReopen); tr.appendChild(tdOpen);
+    tbody.appendChild(tr);
+  });
+}
+
+// Loads a history entry (or anything else) into the SQL2Cypher dialog
+function _s2cLoad(sql, cypher) {
+  document.getElementById('s2c-input').value = sql || '';
+  document.getElementById('s2c-cypher').value = cypher || '';
+  _s2cStatus('');
+  document.getElementById('s2c-modal').style.display = 'flex';
+}
+
+// Records a run in the SQL2Cypher history (best effort: a failure must never disturb the run)
+function _s2cSaveHistory(sql, cypher, count) {
+  api('/api/sql2cypher/history', { sql: sql, cypher: cypher || '', count: count })
+    .catch(function (e) { console.warn('SQL2Cypher history not saved:', e.message || e); });
+}
+
