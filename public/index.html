@@ -340,7 +340,12 @@
             <div class="menu-item" onclick="openSqlHistory();closeMenus()">SQL history</div>
           </div>
         </div>
-        <div class="menu-item" onclick="openSql2CypherDialog();closeMenus()" title="Run a Postgres query on reference or node and show the matching relations / nodes from Neo4j">SQL2Cypher</div>
+        <div class="menu-item has-sub" id="mi-sql2cypher">SQL2Cypher
+          <div class="menu-submenu">
+            <div class="menu-item" onclick="openSql2CypherDialog();closeMenus()" title="Run a Postgres query on reference or node and show the matching relations / nodes from Neo4j">Open SQL2Cypher</div>
+            <div class="menu-item" onclick="openSql2CypherHistory();closeMenus()">SQL2Cypher history</div>
+          </div>
+        </div>
         <div class="menu-item has-sub" id="mi-cypher2sql" style="display:none">Cypher2SQL
           <div class="menu-submenu">
             <div class="menu-item" onclick="openCypher2SqlDialog();closeMenus()" title="Run a Neo4j query that returns RelationID or NodeID values, then a Postgres query on those ids">Open Cypher2SQL</div>
@@ -649,6 +654,13 @@
         The query is run, then the relations with <b>RelationID = reference.id</b> (or the nodes with <b>NodeID = node.id</b>) are loaded from Neo4j into the graph.
       </p>
       <textarea id="s2c-input" rows="6" placeholder="SELECT id FROM reference WHERE title ILIKE '%lipid droplet%' LIMIT 100" style="width:100%;box-sizing:border-box;padding:8px 10px;background:#12151f;color:#e0e0e0;border:1px solid #2d3147;border-radius:6px;font-family:'Courier New',monospace;font-size:12px;resize:vertical;outline:none;margin-bottom:10px"></textarea>
+      <p style="font-size:11px;color:#7a8099;margin:0 0 4px">
+        Optional: a read-only <b>Cypher</b> query that takes the ids found by the SQL query as input. Use
+        <code style="background:#1a1f33;padding:1px 5px;border-radius:3px;color:#8899cc">{NodeIDs}</code> (node.id &rarr; NodeID) and/or
+        <code style="background:#1a1f33;padding:1px 5px;border-radius:3px;color:#8899cc">{RelationIDs}</code> (reference.id &rarr; RelationID).
+        Press <b>Run</b>: the query runs like any Cypher query &mdash; a graph for fewer than 1,000 edges, an Excel export for more, a table for values such as <code style="background:#1a1f33;padding:1px 5px;border-radius:3px;color:#8899cc">count(a)</code>. <b>If this box is empty</b>, Run loads the relations / nodes found by the SQL query into the graph.
+      </p>
+      <textarea id="s2c-cypher" rows="4" placeholder="UNWIND {NodeIDs} AS nodeid MATCH (a:GeneticVariant {NodeID: nodeid})-[r:FunctionalAssociation|Expression|Regulation]-() RETURN count(a)" style="width:100%;box-sizing:border-box;padding:8px 10px;background:#12151f;color:#e0e0e0;border:1px solid #2d3147;border-radius:6px;font-family:'Courier New',monospace;font-size:12px;resize:vertical;outline:none;margin-bottom:10px"></textarea>
       <div style="display:flex;gap:18px;align-items:center;flex-wrap:wrap;font-size:12px;color:#c0c4d4;margin-bottom:8px">
         <label style="margin:0;display:flex;align-items:center;gap:6px;cursor:pointer" title="Relations merged by Curate keep several RelationIDs in a list; finding them scans all relations, which is slow on a large database">
           <input type="checkbox" id="s2c-lists" checked style="width:auto;margin:0"> also match merged relations (RelationID stored as a list — slower)
@@ -657,7 +669,8 @@
       <div id="s2c-status" style="min-height:18px;font-size:12px"></div>
       <div class="modal-actions" style="margin-top:12px">
         <button class="btn-ghost" onclick="document.getElementById('s2c-modal').style.display='none'">Close</button>
-        <button class="btn-primary" id="s2c-run-btn" onclick="runSql2Cypher()">▶ Run</button>
+        <button class="btn-ghost" onclick="openSql2CypherHistory()" title="Earlier SQL / Cypher queries">History</button>
+        <button class="btn-primary" id="s2c-run-btn" onclick="runSql2Cypher()" title="Run the SQL query. With a Cypher query in the second box: run it with the ids found ({NodeIDs} / {RelationIDs}). With that box empty: load the relations / nodes found by the SQL query into the graph">▶ Run</button>
       </div>
     </div>
   </div>
@@ -742,6 +755,50 @@
       </div>
     </div>
   </div>
+
+  <!-- SQL2Cypher history (same features as the Cypher2SQL history; every entry holds the SQL query and, if used, the Cypher query) -->
+  <div id="s2c-history-modal" class="modal-backdrop" style="display:none">
+    <div class="modal-box" style="min-width:860px;max-width:94vw;max-height:88vh;display:flex;flex-direction:column">
+      <h3 style="margin:0 0 12px">SQL2Cypher Query History</h3>
+      <p style="margin:0 0 10px;font-size:12px;color:#a0aec0">Click a row to load its SQL and Cypher into SQL2Cypher, or choose another destination from the dropdown.</p>
+      <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:8px">
+        <input type="text" id="s2h-search" placeholder="&#128269; Search SQL and Cypher&hellip;" oninput="_s2hRender()"
+          style="flex:1;min-width:200px;background:#1a1f35;border:1px solid #3a4060;border-radius:6px;color:#e2e8f0;font-size:13px;padding:6px 10px;outline:none">
+        <label style="display:flex;align-items:center;gap:5px;font-size:12px;color:#a0aec0;cursor:pointer;white-space:nowrap">
+          <input type="checkbox" id="s2h-dedupe" onchange="_s2hRender()" style="width:auto;margin:0"> Latest of each query pair only
+        </label>
+      </div>
+      <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-bottom:8px">
+        <span style="font-size:11px;color:#7a8099">When:</span>
+        <div id="s2h-date-chips" style="display:flex;gap:5px">
+          <button class="ch-chip" data-range="all"   onclick="_s2hSetRange('all')">All time</button>
+          <button class="ch-chip" data-range="today" onclick="_s2hSetRange('today')">Today</button>
+          <button class="ch-chip" data-range="7d"    onclick="_s2hSetRange('7d')">Last 7 days</button>
+          <button class="ch-chip" data-range="30d"   onclick="_s2hSetRange('30d')">Last 30 days</button>
+        </div>
+      </div>
+      <div id="s2h-status" style="color:#a0aec0;font-size:13px;margin-bottom:6px"></div>
+      <div id="s2h-scroll" style="overflow:auto;flex:1;min-height:0;border:1px solid #2a3050;border-radius:6px">
+        <table style="width:100%;border-collapse:collapse">
+          <thead>
+            <tr style="background:#1a1f35;position:sticky;top:0">
+              <th id="s2h-th-date" onclick="_s2hSetSort('date')" style="padding:7px 10px;text-align:left;font-size:12px;color:#a0aec0;font-weight:600;white-space:nowrap;border-bottom:1px solid #2a3050;cursor:pointer;user-select:none">Date</th>
+              <th id="s2h-th-count" onclick="_s2hSetSort('count')" style="padding:7px 10px;text-align:right;font-size:12px;color:#a0aec0;font-weight:600;white-space:nowrap;border-bottom:1px solid #2a3050;cursor:pointer;user-select:none"># rows</th>
+              <th style="padding:7px 10px;text-align:left;font-size:12px;color:#a0aec0;font-weight:600;border-bottom:1px solid #2a3050">SQL</th>
+              <th style="padding:7px 10px;text-align:left;font-size:12px;color:#a0aec0;font-weight:600;border-bottom:1px solid #2a3050">Cypher</th>
+              <th style="border-bottom:1px solid #2a3050"></th>
+              <th style="padding:7px 10px;text-align:center;font-size:12px;color:#a0aec0;font-weight:600;white-space:nowrap;border-bottom:1px solid #2a3050">Open in</th>
+            </tr>
+          </thead>
+          <tbody id="s2h-tbody"></tbody>
+        </table>
+      </div>
+      <div class="modal-actions" style="margin-top:12px">
+        <button class="btn-ghost" onclick="_s2hClose()">Close</button>
+      </div>
+    </div>
+  </div>
+
 
   <!-- SQL2Cypher: asks whether to go on with the Cypher query after the SQL query has run -->
   <div id="s2c-confirm-modal" class="modal-backdrop" style="display:none;z-index:2100">
