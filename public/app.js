@@ -4558,7 +4558,7 @@ async function runNodeCitation() {
   msgEl.textContent = ''; _irnAnsiColor = null; _ncSince = 0;
   _ncSetBusy(true);
   try {
-    await api('/api/node-citation/start', { relTypes: types });
+    await api('/api/node-citation/start', { relTypes: types, workers: parseInt((document.getElementById('nc-workers')||{}).value, 10) || 2 });
   } catch (e) {
     errEl.textContent = e.message || String(e);
     errEl.style.display = '';
