@@ -7446,8 +7446,10 @@ app.post('/api/node-citation/start', dbLimiter, authMiddleware, async (req, res)
     const jobFile = path.join(tmpDir, 'job.json');
     fs.writeFileSync(jobFile, JSON.stringify({ APIconfig: apiConfig, relTypes }), { mode: 0o600 });
     const cleanup = () => { try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (e) {} };
+    const workers = Math.max(1, Math.min(16, parseInt((req.body || {}).workers, 10) || 2));   // Postgres queries at once
+    _pushCurateMsg(job, `Postgres workers: ${workers}`);
     const child = spawn(PYTHON_CMD, ['-u', NODE_CITATION_RUNNER, jobFile],
-      { cwd: __dirname, env: Object.assign({}, process.env, { PYTHONUNBUFFERED: '1', PYTHONIOENCODING: 'utf-8' }) });
+      { cwd: __dirname, env: Object.assign({}, process.env, { PYTHONUNBUFFERED: '1', PYTHONIOENCODING: 'utf-8', CITATION_WORKERS: String(workers) }) });
     job.child = child;
     const feeder = () => {
       let buf = '';
