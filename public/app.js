@@ -10449,7 +10449,7 @@ function _rowMarkupIds(row, role) {
 // regulator (red) or the target (green) keep the colours they have in the Markup sentence column.
 function colorPlainSentence(rawMsrc, regulatorIds, targetIds) {
   if (!rawMsrc) return '';
-  var text = String(rawMsrc).replace(/\s*CONTEXT\{[^}]*\}/g, '').trim();
+  var text = String(rawMsrc).replace(/\s*CONTEXT\{[^}]*\}/g, '').replace(/\s*GLOSSARY\{(?:[^{}]|\{[^{}]*\})*\}/g, '').trim();
   var regex = /ID\{([^=}]+)=([^}]*)\}/g;
   var html = '', last = 0, m;
   while ((m = regex.exec(text)) !== null) {
@@ -10468,7 +10468,7 @@ function stripNlpMarkup(text) {
   if (!text) return '';
   return String(text)
     .replace(/ID\{[^=}]*=([^}]*)\}/g, '$1')
-    .replace(/\s*CONTEXT\{[^}]*\}/g, '')
+    .replace(/\s*CONTEXT\{[^}]*\}/g, '').replace(/\s*GLOSSARY\{(?:[^{}]|\{[^{}]*\})*\}/g, '')
     .trim();
 }
 
@@ -12296,7 +12296,7 @@ function _writeCSVFile(rows, visCols, filename) {
 function buildPlainSentenceRichText(rawMsrc, regulatorIds, targetIds) {
   var plain = function(t) { return { text: t, font: { name: 'Arial', size: 10 } }; };
   if (!rawMsrc) return { richText: [plain('')] };
-  var text = String(rawMsrc).replace(/\s*CONTEXT\{[^}]*\}/g, '').trim();
+  var text = String(rawMsrc).replace(/\s*CONTEXT\{[^}]*\}/g, '').replace(/\s*GLOSSARY\{(?:[^{}]|\{[^{}]*\})*\}/g, '').trim();
   var regex = /ID\{([^=}]+)=([^}]*)\}/g;
   var richText = [], last = 0, m;
   while ((m = regex.exec(text)) !== null) {
