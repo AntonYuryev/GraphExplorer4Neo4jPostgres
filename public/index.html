@@ -365,6 +365,7 @@
         <div class="menu-item" id="mi-refcount" style="display:none" onclick="openCurateDialog('refcount');closeMenus()">Update relations</div>
         <div class="menu-item" id="mi-node-citation" style="display:none" onclick="openNodeCitationDialog();closeMenus()" title="Count the references of each node's relations, by relation type, and store the number with the node in Postgres">Node citation count</div>
         <div class="menu-item" id="mi-relation-citation" style="display:none" onclick="openRelationCitationDialog();closeMenus()" title="Score every relation by its references relative to the citation density of its two nodes, and store it as CitationEnrichement in Neo4j">Relation Citation enrichment</div>
+        <div class="menu-item" id="mi-relation-confidence" style="display:none" onclick="openRelationConfidenceDialog();closeMenus()" title="Give every relation the empirical p-value of its Citation enrichment among the relations of its type, as Assertion confidence in Neo4j">Relation confidence</div>
         <div class="menu-separator"></div>
         <!-- Enabled while nodes or relations are selected in the graph view (user / admin only) — see updateDeleteDbMenu() -->
         <div class="menu-item disabled" id="mi-delete-db" title="Select nodes or relations in the graph first" onclick="deleteSelectedFromDatabase();closeMenus()">Delete selected from database</div>
@@ -916,6 +917,33 @@
         <button class="btn-ghost" id="rc-stop-btn" style="display:none;color:#e05560;border-color:#e05560" onclick="stopRelationCitation()">■ Stop</button>
         <button class="btn-ghost" onclick="closeRelationCitationDialog()">Close</button>
         <button class="btn-primary" id="rc-run-btn" onclick="runRelationCitation()" disabled>Run</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Relation confidence modal (admin only — writes a relation property to Neo4j) -->
+  <div id="relation-confidence-modal" class="modal-backdrop" style="display:none">
+    <div class="modal-box" style="width:720px;max-width:96vw" onclick="event.stopPropagation()">
+      <h3>Database → Relation confidence</h3>
+      <p style="font-size:11px;color:#7a8099;margin-bottom:8px">For each ticked relation type takes the <code>CitationEnrichement</code> values of all its relations (Database → Relation Citation enrichment), builds their distribution and gives every relation its empirical p-value: the share of the relations of the type with the same or a lower enrichment, multiplied by 100 (the higher the Citation enrichment, the higher the confidence). It is stored with the relation in Neo4j as <code>Assertion confidence</code>. Relations without a Citation enrichment get no confidence.</p>
+      <div id="rf-error" class="error-msg" style="display:none"></div>
+      <div style="display:flex;gap:8px;align-items:center;margin-bottom:6px;font-size:12px">
+        <button type="button" class="btn-ghost" id="rf-all-btn" onclick="_rfSelectAll(true)">Select all</button>
+        <button type="button" class="btn-ghost" id="rf-none-btn" onclick="_rfSelectAll(false)">Select none</button>
+        <span id="rf-count" style="color:#7a8099"></span>
+      </div>
+      <div id="rf-types" style="max-height:300px;overflow:auto;border:1px solid #2d3147;border-radius:6px;padding:6px 8px;background:#0d1020;font-size:12px;columns:2"></div>
+      <div style="display:flex;gap:8px;align-items:center;margin-top:8px;font-size:12px;color:#c0c4d4">
+        <label for="rf-workers">Number of Neo4j writers</label>
+        <input type="number" id="rf-workers" min="1" max="16" value="4" style="width:60px">
+        <span style="color:#7a8099">relations written at once (1-16)</span>
+      </div>
+      <div id="rf-status" style="display:none;margin-top:8px;font-size:12px;color:#c0c4d4"></div>
+      <pre id="rf-messages" style="display:none;margin:8px 0 0;height:180px;overflow:auto;background:#0d1020;border:1px solid #2d3147;border-radius:6px;padding:8px 10px;font-size:11px;line-height:1.4;white-space:pre-wrap;color:#c8cde4"></pre>
+      <div class="modal-actions" style="margin-top:12px">
+        <button class="btn-ghost" id="rf-stop-btn" style="display:none;color:#e05560;border-color:#e05560" onclick="stopRelationConfidence()">■ Stop</button>
+        <button class="btn-ghost" onclick="closeRelationConfidenceDialog()">Close</button>
+        <button class="btn-primary" id="rf-run-btn" onclick="runRelationConfidence()" disabled>Run</button>
       </div>
     </div>
   </div>
