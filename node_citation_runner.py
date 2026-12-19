@@ -7,7 +7,7 @@ job.json (written by the App, deleted here as soon as it has been read since it 
   { "APIconfig": { ... current user's Neo4j/Postgres settings ... }, "relTypes": ["Binding", "Regulation", ...] }
 
 For every relation type: collects the NodeIDs of the nodes that have at least one relation of that type and passes
-them to neo4j_nx.node_citation_count(). Everything printed here is streamed into the run's messages. The last lines are
+them to neo4j_nx.node_citation_count(). Nodes that already have "Citation density (<type>)" are skipped unless job.json has "refreshAll": true. Everything printed here is streamed into the run's messages. The last lines are
 a report: nodes updated and minutes per relation type.
 """
 import json
@@ -21,7 +21,7 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
 
-def run(APIconfig: dict, rel_types: list):
+def run(APIconfig: dict, rel_types: list, refresh_all: bool = False):
     from ResnetGraph.ElsevierAPI.api.EmbioPSG_API.PSnx2Neo4j import neo4j_nx
     from ResnetGraph.ElsevierAPI.api.EmbioPSG_API.cypher import Cypher
 
@@ -35,7 +35,7 @@ def run(APIconfig: dict, rel_types: list):
         records, _ = neo4j.run_cypher(cypher, {'request_name': f'{rel_type}_nodeids'})
         node_ids = [r['id'] for r in records]
         print(f'{rel_type}: {len(node_ids)} nodes have {rel_type} relations', flush=True)
-        updated = neo4j.node_citation_count(node_ids, rel_type) if node_ids else 0
+        updated = neo4j.node_citation_count(node_ids, rel_type, skip_existing=not refresh_all) if node_ids else 0
         minutes = (time.time() - start) / 60
         report.append((rel_type, updated, minutes))
         print(f'\033[94m{rel_type}: {updated} nodes updated in {minutes:.1f} min\033[0m', flush=True)
@@ -64,7 +64,7 @@ def main() -> int:
         pass
     sys.stderr = sys.stdout
     try:
-        run(job['APIconfig'], list(job['relTypes']))
+        run(job['APIconfig'], list(job['relTypes']), bool(job.get('refreshAll', False)))
         return 0
     except BaseException:
         traceback.print_exc(file=sys.stdout)
