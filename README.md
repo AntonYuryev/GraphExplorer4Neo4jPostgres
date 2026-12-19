@@ -32,6 +32,8 @@ graph-explorer/
                                    type, and stores them with the node in Postgres (started by server.js)
   relation_citation_runner.py     Database -> Relation citation enrichment: writes CitationEnrichement to every relation in Neo4j from the
                                    references of the relation and the citation densities of its two nodes (started by server.js)
+  relation_confidence_runner.py   Database -> Relation confidence: empirical p-value (x100) of the Citation enrichment of each relation among the
+                                   relations of its type, written to Neo4j as "Assertion confidence" (started by server.js)
   ResnetGraph/
     ElsevierAPI/                  The subset of the ElsevierAPI Python library the runners import
                                    (api/EmbioPSG_API, api/ResnetAPI, utils) — also published separately, see "Releasing to GitHub"
