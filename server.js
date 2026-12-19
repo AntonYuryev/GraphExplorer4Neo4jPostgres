@@ -7444,7 +7444,9 @@ app.post('/api/node-citation/start', dbLimiter, authMiddleware, async (req, res)
 
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nodecitjob-'));
     const jobFile = path.join(tmpDir, 'job.json');
-    fs.writeFileSync(jobFile, JSON.stringify({ APIconfig: apiConfig, relTypes }), { mode: 0o600 });
+    const refreshAll = (req.body || {}).refreshAll === true;
+    _pushCurateMsg(job, refreshAll ? 'Refresh all nodes: nodes that already have a citation density are counted again' : 'Nodes that already have a citation density are skipped');
+    fs.writeFileSync(jobFile, JSON.stringify({ APIconfig: apiConfig, relTypes, refreshAll }), { mode: 0o600 });
     const cleanup = () => { try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (e) {} };
     const workers = Math.max(1, Math.min(16, parseInt((req.body || {}).workers, 10) || 2));   // Postgres queries at once
     _pushCurateMsg(job, `Postgres workers: ${workers}`);
@@ -7497,6 +7499,117 @@ app.post('/api/node-citation/stop', dbLimiter, authMiddleware, (req, res) => {
 app.get('/api/node-citation/progress', dbLimiter, authMiddleware, (req, res) => {
   if (req.user.role !== 'admin') return res.status(403).json({ error: 'Admin only' });
   const job = _userNodeCitationJobs.get(req.user.username);
+  if (!job) return res.json({ running: false, done: false, noJob: true });
+  const since = Math.max(parseInt(req.query.since, 10) || 0, job.base);
+  // same login-keepalive as Curate / RNEF import: a long run must not lose its live view when the token ages
+  if (job.running && req.user.exp && req.user.exp - Math.floor(Date.now() / 1000) < 6 * 3600) {
+    res.set('X-Auth-Token', jwt.sign({ username: req.user.username, role: req.user.role }, JWT_SECRET, { expiresIn: '12h', algorithm: 'HS256' }));
+  }
+  res.json({ running: job.running, done: job.done, error: job.error, stopped: job.stopped, startedAt: job.startedAt,
+             serverNow: Date.now(), totalMs: job.totalMs || null, detail: job.detail, relTypes: job.relTypes,
+             messages: job.messages.slice(since - job.base), next: job.base + job.messages.length });
+});
+
+// ─── Database → Relation citation enrichment ─────────────────────────────────────────
+// Admin only (writes the CitationEnrichement property of relations to Neo4j). The relation-type list is the same as in Node citation count.
+// The work is done by neo4j_nx.relation_citation_enrichment() through relation_citation_runner.py, started like node_citation_runner.py.
+const RELATION_CITATION_RUNNER = path.join(__dirname, 'relation_citation_runner.py');
+const RELATION_CITATION_SKIP = new Set(['is_a', 'part_of', 'derivative_of']);
+const _userRelationCitationJobs = new Map();   // username -> job
+const RELATION_CITATION_LOG_DIR = path.join(LOGS_DIR, 'relation_citation_logs');   // one log file per run, like logs/curation_logs
+
+app.get('/api/relation-citation/reltypes', dbLimiter, authMiddleware, async (req, res) => {
+  if (req.user.role !== 'admin') return res.status(403).json({ error: 'Admin only' });
+  try {
+    const schema = await _fetchSchemaForConn(req.neo4j.driver, req.neo4j.database, req.neo4j.url);
+    if (!schema) return res.status(503).json({ error: 'Schema not available yet' });
+    const relTypes = (schema.relTypes || []).filter(t => !RELATION_CITATION_SKIP.has(String(t).toLowerCase()));
+    res.json({ relTypes });
+  } catch (e) { res.status(500).json({ error: safeError(e) }); }
+});
+
+app.post('/api/relation-citation/start', dbLimiter, authMiddleware, async (req, res) => {
+  if (req.user.role !== 'admin') return res.status(403).json({ error: 'Admin only' });
+  const username = req.user.username;
+  const existing = _userRelationCitationJobs.get(username);
+  if (existing && existing.running) return res.status(409).json({ error: 'A relation citation enrichment run is already in progress for your account.' });
+  if (!req.neo4j || !req.neo4j.driver) return res.status(400).json({ error: 'Neo4j connection is not configured.' });
+  try {
+    const schema = await _fetchSchemaForConn(req.neo4j.driver, req.neo4j.database, req.neo4j.url);
+    const known = new Set((schema && schema.relTypes) || []);
+    const asked = Array.isArray((req.body || {}).relTypes) ? req.body.relTypes.map(String) : [];
+    // only types that are in the schema and not ontological: the name is also used in Cypher by the runner
+    const relTypes = asked.filter(t => known.has(t) && !RELATION_CITATION_SKIP.has(t.toLowerCase()));
+    if (!relTypes.length) return res.status(400).json({ error: 'Select at least one relation type.' });
+    const apiConfig = _buildImportApiConfig(username);
+
+    const job = { running: true, done: false, error: null, stopped: false, cancelRequested: false, startedAt: Date.now(),
+                  detail: '', relTypes, messages: [], base: 0, child: null, logPath: null };
+    try {   // every message of the run is also written, time-stamped, to this file (see _pushCurateMsg)
+      fs.mkdirSync(RELATION_CITATION_LOG_DIR, { recursive: true });
+      const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14);
+      job.logPath = path.join(RELATION_CITATION_LOG_DIR, `relation_citation_${username.replace(/[^A-Za-z0-9_-]/g, '_')}_${stamp}.log`);
+      fs.writeFileSync(job.logPath, '');
+    } catch (e) { job.logPath = null; console.warn('[relation-citation] cannot create log file:', e.message); }
+    _userRelationCitationJobs.set(username, job);
+    if (job.logPath) _pushCurateMsg(job, `Log file: ${job.logPath}`);
+    _pushCurateMsg(job, `Relation citation enrichment for ${relTypes.length} relation type(s): ${relTypes.join(', ')}`);
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'relcitjob-'));
+    const jobFile = path.join(tmpDir, 'job.json');
+    fs.writeFileSync(jobFile, JSON.stringify({ APIconfig: apiConfig, relTypes }), { mode: 0o600 });
+    const cleanup = () => { try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (e) {} };
+    const workers = Math.max(1, Math.min(16, parseInt((req.body || {}).workers, 10) || 2));   // Postgres queries at once
+    _pushCurateMsg(job, `Postgres workers: ${workers}`);
+    const child = spawn(PYTHON_CMD, ['-u', RELATION_CITATION_RUNNER, jobFile],
+      { cwd: __dirname, env: Object.assign({}, process.env, { PYTHONUNBUFFERED: '1', PYTHONIOENCODING: 'utf-8', CITATION_WORKERS: String(workers) }) });
+    job.child = child;
+    const feeder = () => {
+      let buf = '';
+      const emit = (line) => {
+        if (!line.trim()) return;
+        _pushCurateMsg(job, line);
+        job.detail = line.replace(/\x1b\[[0-9;]*[A-Za-z]/g, '').trim();
+      };
+      return (chunk) => {
+        buf += chunk.toString('utf8');
+        let m;
+        while ((m = /\r\n|\n|\r/.exec(buf))) { emit(buf.slice(0, m.index)); buf = buf.slice(m.index + m[0].length); }
+        if (buf.length > 4000) { emit(buf); buf = ''; }
+      };
+    };
+    child.stdout.on('data', feeder());
+    child.stderr.on('data', feeder());
+    const finish = () => { job.running = false; job.done = true; job.child = null; job.finishedAt = Date.now(); job.totalMs = job.finishedAt - job.startedAt; };
+    child.on('error', (err) => { cleanup(); job.error = 'Could not start Python (' + PYTHON_CMD + '): ' + err.message; _pushCurateMsg(job, job.error); finish(); });
+    child.on('close', (code) => {
+      cleanup();
+      if (job.cancelRequested) { job.stopped = true; _pushCurateMsg(job, '\x1b[93mStopped by the user.\x1b[0m'); }
+      else if (code !== 0) { job.error = 'Relation citation enrichment exited with code ' + code + ' — see the messages above.'; _pushCurateMsg(job, job.error); }
+      finish();
+      _pushCurateMsg(job, '\x1b[94mTotal elapsed time: ' + _fmtDuration(job.totalMs) + '\x1b[0m');
+    });
+    res.json({ started: true });
+  } catch (e) {
+    console.error('[relation-citation] start failed:', e.message);
+    res.status(500).json({ error: safeError(e) });
+  }
+});
+
+app.post('/api/relation-citation/stop', dbLimiter, authMiddleware, (req, res) => {
+  if (req.user.role !== 'admin') return res.status(403).json({ error: 'Admin only' });
+  const job = _userRelationCitationJobs.get(req.user.username);
+  if (!job || !job.running || !job.child) return res.status(409).json({ error: 'No relation citation enrichment run is in progress.' });
+  job.cancelRequested = true;
+  const pid = job.child.pid;
+  if (process.platform === 'win32') execFile('taskkill', ['/pid', String(pid), '/T', '/F'], () => {});
+  else { try { process.kill(pid, 'SIGTERM'); } catch (e) {} }
+  res.json({ stopping: true });
+});
+
+app.get('/api/relation-citation/progress', dbLimiter, authMiddleware, (req, res) => {
+  if (req.user.role !== 'admin') return res.status(403).json({ error: 'Admin only' });
+  const job = _userRelationCitationJobs.get(req.user.username);
   if (!job) return res.json({ running: false, done: false, noJob: true });
   const since = Math.max(parseInt(req.query.since, 10) || 0, job.base);
   // same login-keepalive as Curate / RNEF import: a long run must not lose its live view when the token ages
