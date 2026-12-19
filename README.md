@@ -30,6 +30,8 @@ graph-explorer/
                                    counts in Neo4j from Postgres (started by server.js)
   node_citation_runner.py         Database -> Node citation count: counts the references of each node's relations, per relation
                                    type, and stores them with the node in Postgres (started by server.js)
+  relation_citation_runner.py     Database -> Relation citation enrichment: writes CitationEnrichement to every relation in Neo4j from the
+                                   references of the relation and the citation densities of its two nodes (started by server.js)
   ResnetGraph/
     ElsevierAPI/                  The subset of the ElsevierAPI Python library the runners import
                                    (api/EmbioPSG_API, api/ResnetAPI, utils) — also published separately, see "Releasing to GitHub"
