@@ -364,6 +364,7 @@
         <div class="menu-item" id="mi-curate" style="display:none" onclick="openCurateDialog();closeMenus()">Curate</div>
         <div class="menu-item" id="mi-refcount" style="display:none" onclick="openCurateDialog('refcount');closeMenus()">Update relations</div>
         <div class="menu-item" id="mi-node-citation" style="display:none" onclick="openNodeCitationDialog();closeMenus()" title="Count the references of each node's relations, by relation type, and store the number with the node in Postgres">Node citation count</div>
+        <div class="menu-item" id="mi-relation-citation" style="display:none" onclick="openRelationCitationDialog();closeMenus()" title="Score every relation by its references relative to the citation density of its two nodes, and store it as CitationEnrichement in Neo4j">Relation Citation enrichment</div>
         <div class="menu-separator"></div>
         <!-- Enabled while nodes or relations are selected in the graph view (user / admin only) — see updateDeleteDbMenu() -->
         <div class="menu-item disabled" id="mi-delete-db" title="Select nodes or relations in the graph first" onclick="deleteSelectedFromDatabase();closeMenus()">Delete selected from database</div>
@@ -875,6 +876,7 @@
         <span id="nc-count" style="color:#7a8099"></span>
       </div>
       <div id="nc-types" style="max-height:300px;overflow:auto;border:1px solid #2d3147;border-radius:6px;padding:6px 8px;background:#0d1020;font-size:12px;columns:2"></div>
+      <label style="display:flex;align-items:center;gap:6px;margin-top:8px;font-size:12px;color:#c0c4d4;cursor:pointer"><input type="checkbox" id="nc-refresh" style="display:inline-block;width:auto;margin:0;padding:0"> Refresh all nodes <span style="color:#7a8099">(recalculate nodes that already have a citation density; by default they are skipped, so an interrupted run can be continued)</span></label>
       <div style="display:flex;gap:8px;align-items:center;margin-top:8px;font-size:12px;color:#c0c4d4">
         <label for="nc-workers">Number of Postgres workers</label>
         <input type="number" id="nc-workers" min="1" max="16" value="2" style="width:60px">
@@ -886,6 +888,33 @@
         <button class="btn-ghost" id="nc-stop-btn" style="display:none;color:#e05560;border-color:#e05560" onclick="stopNodeCitation()">■ Stop</button>
         <button class="btn-ghost" onclick="closeNodeCitationDialog()">Close</button>
         <button class="btn-primary" id="nc-run-btn" onclick="runNodeCitation()" disabled>Run</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Relation citation enrichment modal (admin only — writes a relation property to Neo4j) -->
+  <div id="relation-citation-modal" class="modal-backdrop" style="display:none">
+    <div class="modal-box" style="width:720px;max-width:96vw" onclick="event.stopPropagation()">
+      <h3>Database → Relation citation enrichment</h3>
+      <p style="font-size:11px;color:#7a8099;margin-bottom:8px">For every relation of each ticked type calculates <code>2 * RelationNumberOfReferences / (Node1CitationDensity + Node2CitationDensity)</code> and writes it, rounded to 4 digits, to the relation in Neo4j as <code>CitationEnrichement</code>. The node citation densities (<code>Citation density (&lt;relation type&gt;)</code> in Postgres) come from Database → Node citation count, which must be run for the type first. Relations whose nodes have no density are skipped.</p>
+      <div id="rc-error" class="error-msg" style="display:none"></div>
+      <div style="display:flex;gap:8px;align-items:center;margin-bottom:6px;font-size:12px">
+        <button type="button" class="btn-ghost" id="rc-all-btn" onclick="_rcSelectAll(true)">Select all</button>
+        <button type="button" class="btn-ghost" id="rc-none-btn" onclick="_rcSelectAll(false)">Select none</button>
+        <span id="rc-count" style="color:#7a8099"></span>
+      </div>
+      <div id="rc-types" style="max-height:300px;overflow:auto;border:1px solid #2d3147;border-radius:6px;padding:6px 8px;background:#0d1020;font-size:12px;columns:2"></div>
+      <div style="display:flex;gap:8px;align-items:center;margin-top:8px;font-size:12px;color:#c0c4d4">
+        <label for="rc-workers">Number of Postgres workers</label>
+        <input type="number" id="rc-workers" min="1" max="16" value="2" style="width:60px">
+        <span style="color:#7a8099">queries running at once; (1-16)</span>
+      </div>
+      <div id="rc-status" style="display:none;margin-top:8px;font-size:12px;color:#c0c4d4"></div>
+      <pre id="rc-messages" style="display:none;margin:8px 0 0;height:180px;overflow:auto;background:#0d1020;border:1px solid #2d3147;border-radius:6px;padding:8px 10px;font-size:11px;line-height:1.4;white-space:pre-wrap;color:#c8cde4"></pre>
+      <div class="modal-actions" style="margin-top:12px">
+        <button class="btn-ghost" id="rc-stop-btn" style="display:none;color:#e05560;border-color:#e05560" onclick="stopRelationCitation()">■ Stop</button>
+        <button class="btn-ghost" onclick="closeRelationCitationDialog()">Close</button>
+        <button class="btn-primary" id="rc-run-btn" onclick="runRelationCitation()" disabled>Run</button>
       </div>
     </div>
   </div>
