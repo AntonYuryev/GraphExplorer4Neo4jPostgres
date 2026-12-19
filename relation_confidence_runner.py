@@ -8,7 +8,7 @@ job.json (written by the App, deleted here as soon as it has been read since it 
 
 For every relation type calls neo4j_nx.relation_confidence(): the distribution of the Neo4j relationship property
 CitationEnrichement over all relations of the type (written by Database -> Relation Citation enrichment) gives every relation
-its empirical p-value; 100 * p-value, rounded to 2 digits, is written to the relation as "Assertion confidence"
+its empirical p-value (the share of the relations of the type with a lower score; relations tied at the bottom get 0); 100 * p-value, rounded to 2 digits, is written to the relation as "Assertion confidence"
 (the higher the Citation enrichment, the higher the confidence). Everything printed here is streamed into the run's messages.
 The last lines are a report: relations updated and minutes per relation type.
 """
