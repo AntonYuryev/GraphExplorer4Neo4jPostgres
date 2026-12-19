@@ -541,6 +541,12 @@ const NEO4J_PROP_LABELS = {
   'RelationID': 'Relation ID',
   'CitationEnrichement': 'Citation enrichment'
 };
+// Text of a relation property in a table cell: "Assertion confidence" (Database -> Relation confidence) always with 2 decimals
+function _neo4jPropText(prop, value) {
+  if (value == null) return '';
+  if (prop === 'Assertion confidence') { var x = Number(value); if (isFinite(x)) return x.toFixed(2); }
+  return String(value);
+}
 function _neo4jPropDefs() {
   var keys = (typeof _schemaCache !== 'undefined' && _schemaCache && _schemaCache.propKeys) || [];
   if (!keys.length) return NEO4J_PROP_DEFS;
@@ -814,6 +820,7 @@ function showApp() {
     document.getElementById('mi-refcount').style.display = '';
     document.getElementById('mi-node-citation').style.display = '';
     document.getElementById('mi-relation-citation').style.display = '';
+    document.getElementById('mi-relation-confidence').style.display = '';
     var _c2sMi = document.getElementById('mi-cypher2sql'); if (_c2sMi) _c2sMi.style.display = '';
   }
   // Initialise Agentic AI (show button, load LLM config)
@@ -4767,6 +4774,126 @@ async function _rcReattach() {
 }
 
 
+// ─── Database → Relation confidence (admin) ─────────────────────────────────
+var _rfRunning = false, _rfSince = 0, _rfPollHandle = null, _rfFails = 0;
+
+async function openRelationConfidenceDialog() {
+  document.getElementById('relation-confidence-modal').style.display = 'flex';
+  var errEl = document.getElementById('rf-error');
+  errEl.style.display = 'none';
+  if (_rfRunning) return;   // reopened mid-run: keep the live view
+  document.getElementById('rf-run-btn').disabled = true;
+  try {
+    var data = await api('/api/relation-confidence/reltypes', null, 'GET');   // from the cached schema, without is_a / part_of / derivative_of
+    var box = document.getElementById('rf-types');
+    box.innerHTML = (data.relTypes || []).slice().sort(function (x, y) { return String(x).toLowerCase().localeCompare(String(y).toLowerCase()); }).map(function (t, i) {
+      return '<label style="display:flex;align-items:center;gap:6px;padding:2px 0;break-inside:avoid;cursor:pointer"><input type="checkbox" style="display:inline-block;width:auto;margin:0;padding:0" class="rf-type" value="' + escHtml(t) + '" checked onchange="_rfUpdateCount()"> ' + escHtml(t) + '</label>';
+    }).join('') || '<span style="color:#7a8099">No relation types in the schema.</span>';
+    _rfUpdateCount();
+    await _rfReattach();
+  } catch (e) {
+    errEl.textContent = e.message || String(e);
+    errEl.style.display = '';
+  }
+}
+function _rfChecked() { return Array.prototype.map.call(document.querySelectorAll('#rf-types .rf-type:checked'), function (c) { return c.value; }); }
+function _rfSelectAll(on) { document.querySelectorAll('#rf-types .rf-type').forEach(function (c) { c.checked = on; }); _rfUpdateCount(); }
+function _rfUpdateCount() {
+  var all = document.querySelectorAll('#rf-types .rf-type').length, n = _rfChecked().length;
+  document.getElementById('rf-count').textContent = n + ' of ' + all + ' relation types selected';
+  document.getElementById('rf-run-btn').disabled = _rfRunning || !n;
+}
+function _rfSetBusy(busy) {
+  _rfRunning = busy;
+  var stopBtn = document.getElementById('rf-stop-btn');
+  stopBtn.style.display = busy ? '' : 'none'; stopBtn.disabled = false;
+  document.querySelectorAll('#rf-types .rf-type').forEach(function (c) { c.disabled = busy; });
+  ['rf-all-btn', 'rf-none-btn'].forEach(function (id) { document.getElementById(id).disabled = busy; });
+  _rfUpdateCount();
+}
+function closeRelationConfidenceDialog() {
+  document.getElementById('relation-confidence-modal').style.display = 'none';
+  if (_rfRunning) showAlignHint('Relation confidence continues to run in the background. Reopen Database → Relation confidence to see its progress.', true);
+}
+async function runRelationConfidence() {
+  if (_rfRunning) return;
+  var types = _rfChecked();
+  if (!types.length) return;
+  if (!confirm('Calculate the confidence of the relations of ' + types.length + ' relation type(s) and write it to the relations in Neo4j?\n\nRelation Citation enrichment must have been run for these types first. The confidence of all relations of each type is recalculated.')) return;
+  var errEl = document.getElementById('rf-error');
+  errEl.style.display = 'none';
+  var msgEl = document.getElementById('rf-messages');
+  msgEl.textContent = ''; _irnAnsiColor = null; _rfSince = 0;
+  _rfSetBusy(true);
+  try {
+    await api('/api/relation-confidence/start', { relTypes: types, workers: parseInt((document.getElementById('rf-workers')||{}).value, 10) || 2 });
+  } catch (e) {
+    errEl.textContent = e.message || String(e);
+    errEl.style.display = '';
+    _rfSetBusy(false);
+    if (/already in progress/i.test(e.message || '')) _rfReattach();
+    return;
+  }
+  msgEl.style.display = '';
+  document.getElementById('rf-status').style.display = '';
+  if (_rfPollHandle) clearTimeout(_rfPollHandle);
+  _pollRelationConfidence();
+}
+async function stopRelationConfidence() {
+  if (!_rfRunning) return;
+  if (!confirm('Stop the relation confidence run?\n\nConfidence values already written stay; the relation type in progress is incomplete.')) return;
+  var btn = document.getElementById('rf-stop-btn');
+  btn.disabled = true;
+  try { await api('/api/relation-confidence/stop', {}); }
+  catch (e) { btn.disabled = false; var errEl = document.getElementById('rf-error'); errEl.textContent = e.message || String(e); errEl.style.display = ''; }
+}
+function _rfApplyJob(job) {
+  var st = document.getElementById('rf-status');
+  st.style.display = '';
+  var elapsed = job.done && job.totalMs != null ? job.totalMs : (job.startedAt ? Date.now() + (job.serverNow - Date.now()) - job.startedAt : 0);
+  var mins = ' <span style="color:#7a8099">— ' + (job.done ? 'total ' : 'elapsed ') + (elapsed / 60000).toFixed(1) + ' min</span>';
+  if (job.running) st.innerHTML = '<span style="color:#8fb8ff">⏳ ' + escHtml(job.detail || 'Starting…') + '</span>' + mins;
+  else if (job.done) st.innerHTML = job.stopped ? '<b style="color:#ffd166">Stopped.</b>' + mins
+    : job.error ? '<b style="color:#e05560">Failed.</b> ' + escHtml(job.error) + mins
+    : '<b style="color:#7ee8a2">Finished.</b> See the report below.' + mins;
+}
+async function _pollRelationConfidence() {
+  var msgEl = document.getElementById('rf-messages');
+  try {
+    var job = await api('/api/relation-confidence/progress?since=' + _rfSince, null, 'GET');
+    if (job.noJob) { _rfSetBusy(false); return; }
+    if (job.messages && job.messages.length) {
+      var atBottom = msgEl.scrollHeight - msgEl.scrollTop - msgEl.clientHeight < 30;
+      _irnAppendAnsi(msgEl, job.messages);
+      if (atBottom) msgEl.scrollTop = msgEl.scrollHeight;
+    }
+    _rfSince = job.next;
+    _rfApplyJob(job);
+    if (job.done) { _rfSetBusy(false); return; }
+    _rfFails = 0;
+    _rfPollHandle = setTimeout(_pollRelationConfidence, 1000);
+  } catch (e) {
+    _rfFails++;
+    document.getElementById('rf-status').innerHTML = '<span style="color:#e0a050">Lost contact with the server (' + escHtml(e.message || String(e)) + ') — retrying…</span>';
+    if (_rfFails < 30) { _rfPollHandle = setTimeout(_pollRelationConfidence, 3000); return; }
+    _rfFails = 0; _rfSetBusy(false);
+  }
+}
+async function _rfReattach() {
+  try {
+    var job = await api('/api/relation-confidence/progress?since=0', null, 'GET');
+    if (job.noJob) return;
+    var msgEl = document.getElementById('rf-messages');
+    msgEl.style.display = ''; msgEl.textContent = ''; _irnAnsiColor = null;
+    _irnAppendAnsi(msgEl, job.messages || []);
+    msgEl.scrollTop = msgEl.scrollHeight;
+    _rfSince = job.next;
+    _rfApplyJob(job);
+    if (job.running) { _rfSetBusy(true); if (_rfPollHandle) clearTimeout(_rfPollHandle); _rfPollHandle = setTimeout(_pollRelationConfidence, 1000); }
+  } catch (e) { /* no job */ }
+}
+
+
 function closeCurateDialog() {
   document.getElementById('curate-modal').style.display = 'none';
   if (_curRunning) showAlignHint('Curation will continue to run in the background. Reopen Database → Curate to see its progress.', true);
@@ -7586,7 +7713,7 @@ async function exportQueryCSVRelations(query, relationIdChunks) {
     };
     columnDefs.forEach(function(col) {
       if (col.source === 'neo4j') {
-        row[col.key] = edge.properties[col.dbField] != null ? String(edge.properties[col.dbField]) : '';
+        row[col.key] = _neo4jPropText(col.dbField, edge.properties[col.dbField]);
       } else if (col.source === 'node_prop') {
         var npNode = col.nodeRole === 'tgt' ? tgtNode : srcNode;
         row[col.key] = (npNode && npNode.properties && npNode.properties[col.dbField] != null)
@@ -7994,7 +8121,7 @@ async function exportQueryRelations(query, relationIdChunks) {
     };
     columnDefs.forEach(function(col) {
       if (col.source === 'neo4j') {
-        row[col.key] = edge.properties[col.dbField] != null ? String(edge.properties[col.dbField]) : '';
+        row[col.key] = _neo4jPropText(col.dbField, edge.properties[col.dbField]);
       } else if (col.source === 'node_prop') {
         var npNode = col.nodeRole === 'tgt' ? tgtNode : srcNode;
         row[col.key] = (npNode && npNode.properties && npNode.properties[col.dbField] != null)
@@ -11267,7 +11394,7 @@ async function loadRelationData() {
     };
     columnDefs.forEach(function(col) {
       if (col.source === 'neo4j') {
-        row[col.key] = edge.properties[col.dbField] != null ? String(edge.properties[col.dbField]) : '';
+        row[col.key] = _neo4jPropText(col.dbField, edge.properties[col.dbField]);
       } else if (col.source === 'node_prop') {
         var npNode = col.nodeRole === 'tgt' ? tgtNode : srcNode;
         row[col.key] = (npNode && npNode.properties && npNode.properties[col.dbField] != null)
