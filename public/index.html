@@ -904,6 +904,7 @@
         <span id="rc-count" style="color:#7a8099"></span>
       </div>
       <div id="rc-types" style="max-height:300px;overflow:auto;border:1px solid #2d3147;border-radius:6px;padding:6px 8px;background:#0d1020;font-size:12px;columns:2"></div>
+      <label style="display:flex;align-items:center;gap:6px;margin-top:8px;font-size:12px;color:#c0c4d4;cursor:pointer"><input type="checkbox" id="rc-refresh" style="display:inline-block;width:auto;margin:0;padding:0"> Refresh all relations <span style="color:#7a8099">(score again relations that already have a Citation enrichment; by default they are skipped, so an interrupted run can be continued)</span></label>
       <div style="display:flex;gap:8px;align-items:center;margin-top:8px;font-size:12px;color:#c0c4d4">
         <label for="rc-workers">Number of Postgres workers</label>
         <input type="number" id="rc-workers" min="1" max="16" value="2" style="width:60px">
