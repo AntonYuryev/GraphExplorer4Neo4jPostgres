@@ -793,6 +793,7 @@ function showApp() {
     document.getElementById('mi-curate').style.display = '';
     document.getElementById('mi-refcount').style.display = '';
     document.getElementById('mi-node-citation').style.display = '';
+    document.getElementById('mi-relation-citation').style.display = '';
     var _c2sMi = document.getElementById('mi-cypher2sql'); if (_c2sMi) _c2sMi.style.display = '';
   }
   // Initialise Agentic AI (show button, load LLM config)
@@ -4518,7 +4519,7 @@ async function openNodeCitationDialog() {
   try {
     var data = await api('/api/node-citation/reltypes', null, 'GET');   // from the cached schema, without is_a / part_of / derivative_of
     var box = document.getElementById('nc-types');
-    box.innerHTML = (data.relTypes || []).map(function (t, i) {
+    box.innerHTML = (data.relTypes || []).slice().sort(function (x, y) { return String(x).toLowerCase().localeCompare(String(y).toLowerCase()); }).map(function (t, i) {
       return '<label style="display:flex;align-items:center;gap:6px;padding:2px 0;break-inside:avoid;cursor:pointer"><input type="checkbox" style="display:inline-block;width:auto;margin:0;padding:0" class="nc-type" value="' + escHtml(t) + '" checked onchange="_ncUpdateCount()"> ' + escHtml(t) + '</label>';
     }).join('') || '<span style="color:#7a8099">No relation types in the schema.</span>';
     _ncUpdateCount();
@@ -4540,7 +4541,7 @@ function _ncSetBusy(busy) {
   var stopBtn = document.getElementById('nc-stop-btn');
   stopBtn.style.display = busy ? '' : 'none'; stopBtn.disabled = false;
   document.querySelectorAll('#nc-types .nc-type').forEach(function (c) { c.disabled = busy; });
-  ['nc-all-btn', 'nc-none-btn'].forEach(function (id) { document.getElementById(id).disabled = busy; });
+  ['nc-all-btn', 'nc-none-btn', 'nc-refresh'].forEach(function (id) { document.getElementById(id).disabled = busy; });
   _ncUpdateCount();
 }
 function closeNodeCitationDialog() {
@@ -4558,7 +4559,7 @@ async function runNodeCitation() {
   msgEl.textContent = ''; _irnAnsiColor = null; _ncSince = 0;
   _ncSetBusy(true);
   try {
-    await api('/api/node-citation/start', { relTypes: types, workers: parseInt((document.getElementById('nc-workers')||{}).value, 10) || 2 });
+    await api('/api/node-citation/start', { relTypes: types, workers: parseInt((document.getElementById('nc-workers')||{}).value, 10) || 2, refreshAll: !!(document.getElementById('nc-refresh')||{}).checked });
   } catch (e) {
     errEl.textContent = e.message || String(e);
     errEl.style.display = '';
@@ -4622,6 +4623,126 @@ async function _ncReattach() {
     _ncSince = job.next;
     _ncApplyJob(job);
     if (job.running) { _ncSetBusy(true); if (_ncPollHandle) clearTimeout(_ncPollHandle); _ncPollHandle = setTimeout(_pollNodeCitation, 1000); }
+  } catch (e) { /* no job */ }
+}
+
+
+// ─── Database → Relation citation enrichment (admin) ─────────────────────────────────
+var _rcRunning = false, _rcSince = 0, _rcPollHandle = null, _rcFails = 0;
+
+async function openRelationCitationDialog() {
+  document.getElementById('relation-citation-modal').style.display = 'flex';
+  var errEl = document.getElementById('rc-error');
+  errEl.style.display = 'none';
+  if (_rcRunning) return;   // reopened mid-run: keep the live view
+  document.getElementById('rc-run-btn').disabled = true;
+  try {
+    var data = await api('/api/relation-citation/reltypes', null, 'GET');   // from the cached schema, without is_a / part_of / derivative_of
+    var box = document.getElementById('rc-types');
+    box.innerHTML = (data.relTypes || []).slice().sort(function (x, y) { return String(x).toLowerCase().localeCompare(String(y).toLowerCase()); }).map(function (t, i) {
+      return '<label style="display:flex;align-items:center;gap:6px;padding:2px 0;break-inside:avoid;cursor:pointer"><input type="checkbox" style="display:inline-block;width:auto;margin:0;padding:0" class="rc-type" value="' + escHtml(t) + '" checked onchange="_rcUpdateCount()"> ' + escHtml(t) + '</label>';
+    }).join('') || '<span style="color:#7a8099">No relation types in the schema.</span>';
+    _rcUpdateCount();
+    await _rcReattach();
+  } catch (e) {
+    errEl.textContent = e.message || String(e);
+    errEl.style.display = '';
+  }
+}
+function _rcChecked() { return Array.prototype.map.call(document.querySelectorAll('#rc-types .rc-type:checked'), function (c) { return c.value; }); }
+function _rcSelectAll(on) { document.querySelectorAll('#rc-types .rc-type').forEach(function (c) { c.checked = on; }); _rcUpdateCount(); }
+function _rcUpdateCount() {
+  var all = document.querySelectorAll('#rc-types .rc-type').length, n = _rcChecked().length;
+  document.getElementById('rc-count').textContent = n + ' of ' + all + ' relation types selected';
+  document.getElementById('rc-run-btn').disabled = _rcRunning || !n;
+}
+function _rcSetBusy(busy) {
+  _rcRunning = busy;
+  var stopBtn = document.getElementById('rc-stop-btn');
+  stopBtn.style.display = busy ? '' : 'none'; stopBtn.disabled = false;
+  document.querySelectorAll('#rc-types .rc-type').forEach(function (c) { c.disabled = busy; });
+  ['rc-all-btn', 'rc-none-btn'].forEach(function (id) { document.getElementById(id).disabled = busy; });
+  _rcUpdateCount();
+}
+function closeRelationCitationDialog() {
+  document.getElementById('relation-citation-modal').style.display = 'none';
+  if (_rcRunning) showAlignHint('Relation citation enrichment continues to run in the background. Reopen Database → Relation citation enrichment to see its progress.', true);
+}
+async function runRelationCitation() {
+  if (_rcRunning) return;
+  var types = _rcChecked();
+  if (!types.length) return;
+  if (!confirm('Calculate citation enrichment for ' + types.length + ' relation type(s) and write it to the relations in Neo4j?\n\nNode citation count must have been run for these types first. This can take a long time on a large database.')) return;
+  var errEl = document.getElementById('rc-error');
+  errEl.style.display = 'none';
+  var msgEl = document.getElementById('rc-messages');
+  msgEl.textContent = ''; _irnAnsiColor = null; _rcSince = 0;
+  _rcSetBusy(true);
+  try {
+    await api('/api/relation-citation/start', { relTypes: types, workers: parseInt((document.getElementById('rc-workers')||{}).value, 10) || 2 });
+  } catch (e) {
+    errEl.textContent = e.message || String(e);
+    errEl.style.display = '';
+    _rcSetBusy(false);
+    if (/already in progress/i.test(e.message || '')) _rcReattach();
+    return;
+  }
+  msgEl.style.display = '';
+  document.getElementById('rc-status').style.display = '';
+  if (_rcPollHandle) clearTimeout(_rcPollHandle);
+  _pollRelationCitation();
+}
+async function stopRelationCitation() {
+  if (!_rcRunning) return;
+  if (!confirm('Stop the relation citation enrichment run?\n\nScores already written stay; the relation type in progress is incomplete.')) return;
+  var btn = document.getElementById('rc-stop-btn');
+  btn.disabled = true;
+  try { await api('/api/relation-citation/stop', {}); }
+  catch (e) { btn.disabled = false; var errEl = document.getElementById('rc-error'); errEl.textContent = e.message || String(e); errEl.style.display = ''; }
+}
+function _rcApplyJob(job) {
+  var st = document.getElementById('rc-status');
+  st.style.display = '';
+  var elapsed = job.done && job.totalMs != null ? job.totalMs : (job.startedAt ? Date.now() + (job.serverNow - Date.now()) - job.startedAt : 0);
+  var mins = ' <span style="color:#7a8099">— ' + (job.done ? 'total ' : 'elapsed ') + (elapsed / 60000).toFixed(1) + ' min</span>';
+  if (job.running) st.innerHTML = '<span style="color:#8fb8ff">⏳ ' + escHtml(job.detail || 'Starting…') + '</span>' + mins;
+  else if (job.done) st.innerHTML = job.stopped ? '<b style="color:#ffd166">Stopped.</b>' + mins
+    : job.error ? '<b style="color:#e05560">Failed.</b> ' + escHtml(job.error) + mins
+    : '<b style="color:#7ee8a2">Finished.</b> See the report below.' + mins;
+}
+async function _pollRelationCitation() {
+  var msgEl = document.getElementById('rc-messages');
+  try {
+    var job = await api('/api/relation-citation/progress?since=' + _rcSince, null, 'GET');
+    if (job.noJob) { _rcSetBusy(false); return; }
+    if (job.messages && job.messages.length) {
+      var atBottom = msgEl.scrollHeight - msgEl.scrollTop - msgEl.clientHeight < 30;
+      _irnAppendAnsi(msgEl, job.messages);
+      if (atBottom) msgEl.scrollTop = msgEl.scrollHeight;
+    }
+    _rcSince = job.next;
+    _rcApplyJob(job);
+    if (job.done) { _rcSetBusy(false); return; }
+    _rcFails = 0;
+    _rcPollHandle = setTimeout(_pollRelationCitation, 1000);
+  } catch (e) {
+    _rcFails++;
+    document.getElementById('rc-status').innerHTML = '<span style="color:#e0a050">Lost contact with the server (' + escHtml(e.message || String(e)) + ') — retrying…</span>';
+    if (_rcFails < 30) { _rcPollHandle = setTimeout(_pollRelationCitation, 3000); return; }
+    _rcFails = 0; _rcSetBusy(false);
+  }
+}
+async function _rcReattach() {
+  try {
+    var job = await api('/api/relation-citation/progress?since=0', null, 'GET');
+    if (job.noJob) return;
+    var msgEl = document.getElementById('rc-messages');
+    msgEl.style.display = ''; msgEl.textContent = ''; _irnAnsiColor = null;
+    _irnAppendAnsi(msgEl, job.messages || []);
+    msgEl.scrollTop = msgEl.scrollHeight;
+    _rcSince = job.next;
+    _rcApplyJob(job);
+    if (job.running) { _rcSetBusy(true); if (_rcPollHandle) clearTimeout(_rcPollHandle); _rcPollHandle = setTimeout(_pollRelationCitation, 1000); }
   } catch (e) { /* no job */ }
 }
 
