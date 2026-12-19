@@ -7557,7 +7557,9 @@ app.post('/api/relation-citation/start', dbLimiter, authMiddleware, async (req, 
 
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'relcitjob-'));
     const jobFile = path.join(tmpDir, 'job.json');
-    fs.writeFileSync(jobFile, JSON.stringify({ APIconfig: apiConfig, relTypes }), { mode: 0o600 });
+    const refreshAll = (req.body || {}).refreshAll === true;
+    _pushCurateMsg(job, refreshAll ? 'Refresh all relations: relations that already have a score are scored again' : 'Relations that already have a score are skipped');
+    fs.writeFileSync(jobFile, JSON.stringify({ APIconfig: apiConfig, relTypes, refreshAll }), { mode: 0o600 });
     const cleanup = () => { try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (e) {} };
     const workers = Math.max(1, Math.min(16, parseInt((req.body || {}).workers, 10) || 2));   // Postgres queries at once
     _pushCurateMsg(job, `Postgres workers: ${workers}`);
