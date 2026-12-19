@@ -925,7 +925,7 @@
   <div id="relation-confidence-modal" class="modal-backdrop" style="display:none">
     <div class="modal-box" style="width:720px;max-width:96vw" onclick="event.stopPropagation()">
       <h3>Database → Relation confidence</h3>
-      <p style="font-size:11px;color:#7a8099;margin-bottom:8px">For each ticked relation type takes the <code>CitationEnrichement</code> values of all its relations (Database → Relation Citation enrichment), builds their distribution and gives every relation its empirical p-value: the share of the relations of the type with the same or a lower enrichment, multiplied by 100 (the higher the Citation enrichment, the higher the confidence). It is stored with the relation in Neo4j as <code>Assertion confidence</code>. Relations without a Citation enrichment get no confidence.</p>
+      <p style="font-size:11px;color:#7a8099;margin-bottom:8px">For each ticked relation type takes the <code>CitationEnrichement</code> values of all its relations (Database → Relation Citation enrichment), builds their distribution and gives every relation its empirical p-value: the share of the relations of the type with a lower enrichment, multiplied by 100 (the higher the Citation enrichment, the higher the confidence; relations with the lowest score, for example 0, get 0). It is stored with the relation in Neo4j as <code>Assertion confidence</code>. Relations without a Citation enrichment get no confidence.</p>
       <div id="rf-error" class="error-msg" style="display:none"></div>
       <div style="display:flex;gap:8px;align-items:center;margin-bottom:6px;font-size:12px">
         <button type="button" class="btn-ghost" id="rf-all-btn" onclick="_rfSelectAll(true)">Select all</button>
