@@ -515,6 +515,7 @@ const NEO4J_PROP_DEFS = [
   { prop: 'CellLineName',                   label: 'CellLineName' },
   { prop: 'CellType',                       label: 'CellType' },
   { prop: 'ChangeType',                     label: 'ChangeType' },
+  { prop: 'CitationEnrichement',            label: 'Citation enrichment' },   // Database -> Relation Citation enrichment (spelling of the Neo4j property)
   { prop: 'Bibliographic credibility score',label: 'Bibliographic credibility score' },
   { prop: 'Confidence',                     label: 'Confidence' },
   { prop: 'createdAt',                      label: 'createdAt' },
@@ -530,6 +531,25 @@ const NEO4J_PROP_DEFS = [
   { prop: 'Tissue',                         label: 'Tissue' },
   { prop: 'updatedAt',                      label: 'updatedAt' },
 ];
+
+// The relation properties offered in the Columns dialog and loaded with the relations come from the Neo4j schema
+// (property keys of all relationships: cached on the server in statistics_cache.json, recalculated by Database -> Reload
+// schema), so a new property such as CitationEnrichement appears without a code change. NEO4J_PROP_DEFS above gives the
+// display names and is the list used while the schema is not loaded yet. Properties that are graph columns already are left out.
+const NEO4J_PROP_NOT_LISTED = { effect: 1, relationnumberofreferences: 1, relationnumberofsentences: 1 };
+const NEO4J_PROP_LABELS = {
+  'RelationID': 'Relation ID',
+  'CitationEnrichement': 'Citation enrichment'
+};
+function _neo4jPropDefs() {
+  var keys = (typeof _schemaCache !== 'undefined' && _schemaCache && _schemaCache.propKeys) || [];
+  if (!keys.length) return NEO4J_PROP_DEFS;
+  var known = {};
+  NEO4J_PROP_DEFS.forEach(function(d) { known[d.prop] = d.label; });
+  return keys.filter(function(k) { return k && !NEO4J_PROP_NOT_LISTED[String(k).toLowerCase()]; })
+    .map(function(k) { return { prop: k, label: NEO4J_PROP_LABELS[k] || known[k] || k }; })
+    .sort(function(a, b) { return a.label.toLowerCase().localeCompare(b.label.toLowerCase()); });
+}
 
 // Hardcoded scopus_data columns and their display labels.
 // Joined to reference via: reference.unique_id = scopus_data.reference_id
@@ -4661,7 +4681,7 @@ function _rcSetBusy(busy) {
   var stopBtn = document.getElementById('rc-stop-btn');
   stopBtn.style.display = busy ? '' : 'none'; stopBtn.disabled = false;
   document.querySelectorAll('#rc-types .rc-type').forEach(function (c) { c.disabled = busy; });
-  ['rc-all-btn', 'rc-none-btn'].forEach(function (id) { document.getElementById(id).disabled = busy; });
+  ['rc-all-btn', 'rc-none-btn', 'rc-refresh'].forEach(function (id) { document.getElementById(id).disabled = busy; });
   _rcUpdateCount();
 }
 function closeRelationCitationDialog() {
@@ -4679,7 +4699,7 @@ async function runRelationCitation() {
   msgEl.textContent = ''; _irnAnsiColor = null; _rcSince = 0;
   _rcSetBusy(true);
   try {
-    await api('/api/relation-citation/start', { relTypes: types, workers: parseInt((document.getElementById('rc-workers')||{}).value, 10) || 2 });
+    await api('/api/relation-citation/start', { relTypes: types, workers: parseInt((document.getElementById('rc-workers')||{}).value, 10) || 2, refreshAll: !!(document.getElementById('rc-refresh')||{}).checked });
   } catch (e) {
     errEl.textContent = e.message || String(e);
     errEl.style.display = '';
@@ -7520,7 +7540,7 @@ async function exportQueryCSVRelations(query, relationIdChunks) {
   // Ensure NEO4J_PROP_DEFS columns are registered (mirrors exportQueryRelations)
   var existingNeo4j = {};
   columnDefs.forEach(function(c) { if (c.source === 'neo4j') existingNeo4j[c.dbField] = c; });
-  NEO4J_PROP_DEFS.forEach(function(def) {
+  _neo4jPropDefs().forEach(function(def) {
     if (!existingNeo4j[def.prop]) {
       var nc = { key: 'neo4j_' + def.prop, label: def.label, visible: false, source: 'neo4j', dbField: def.prop };
       columnDefs.push(nc); existingNeo4j[def.prop] = nc;
@@ -7934,7 +7954,7 @@ async function exportQueryRelations(query, relationIdChunks) {
   // Ensure NEO4J_PROP_DEFS columns exist (same logic as loadRelationData)
   var existingNeo4j = {};
   columnDefs.forEach(function(c) { if (c.source === 'neo4j') existingNeo4j[c.dbField] = c; });
-  NEO4J_PROP_DEFS.forEach(function(def) {
+  _neo4jPropDefs().forEach(function(def) {
     if (!existingNeo4j[def.prop]) {
       var newCol = { key: 'neo4j_' + def.prop, label: def.label, visible: false, source: 'neo4j', dbField: def.prop };
       columnDefs.push(newCol); existingNeo4j[def.prop] = newCol;
@@ -11207,7 +11227,7 @@ async function loadRelationData() {
   // Ensure all NEO4J_PROP_DEFS columns exist in columnDefs (hidden by default).
   var existingNeo4j = {};
   columnDefs.forEach(function(c) { if (c.source === 'neo4j') existingNeo4j[c.dbField] = c; });
-  NEO4J_PROP_DEFS.forEach(function(def) {
+  _neo4jPropDefs().forEach(function(def) {
     if (!existingNeo4j[def.prop]) {
       var newCol = { key: 'neo4j_' + def.prop, label: def.label, visible: false, source: 'neo4j', dbField: def.prop };
       columnDefs.push(newCol);
@@ -11681,7 +11701,7 @@ async function openColumnsDialog() {
     neo4jList.innerHTML = '';
     var existingNeo4jMap = {};
     columnDefs.forEach(function(c) { if (c.source === 'neo4j') existingNeo4jMap[c.dbField] = c; });
-    NEO4J_PROP_DEFS.forEach(function(def) {
+    _neo4jPropDefs().forEach(function(def) {
       if (!existingNeo4jMap[def.prop]) {
         var newCol = { key: 'neo4j_' + def.prop, label: def.label, visible: false, source: 'neo4j', dbField: def.prop };
         columnDefs.push(newCol);
