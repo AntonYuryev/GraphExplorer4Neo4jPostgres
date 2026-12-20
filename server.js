@@ -3784,6 +3784,40 @@ function _c2sAnalyze(cypherIn) {
   };
 }
 
+
+// ─── Delete one entry from a history file ─────────────────────────────────────
+// Entries are identified by their ISO timestamp plus the decoded text field(s); only the first
+// matching line is removed. Lines are NDJSON (v:2 = base64 text) or legacy TSV (date \t query \t count).
+function _historyDeleteEntry(file, date, texts, fields) {
+  if (!fs.existsSync(file)) return false;
+  const dec = (o, v) => (o.v === 2 ? (() => { try { return Buffer.from(String(v || ''), 'base64').toString('utf8'); } catch (_) { return ''; } })() : String(v || ''));
+  const lines = fs.readFileSync(file, 'utf8').split('\n');
+  let removed = false;
+  const kept = lines.filter(line => {
+    if (removed || !line.trim()) return true;
+    let d, t;
+    if (line.trimStart().startsWith('{')) {
+      try { const o = JSON.parse(line); d = String(o.date || ''); t = fields.map(f => dec(o, o[f])); } catch (_) { return true; }
+    } else {
+      const parts = line.split('\t'); d = parts[0] || ''; t = [parts[1] || ''];
+    }
+    if (d === date && t.length === texts.length && t.every((x, i) => x === texts[i])) { removed = true; return false; }
+    return true;
+  });
+  if (removed) fs.writeFileSync(file, kept.join('\n'), 'utf8');
+  return removed;
+}
+function _historyDeleteRoute(file, fields) {
+  return (req, res) => {
+    const b = req.body || {};
+    const date = String(b.date || '');
+    const texts = fields.map(f => String(b[f] == null ? '' : b[f]));
+    if (!date) return res.status(400).json({ error: 'date required' });
+    try { res.json({ ok: true, removed: _historyDeleteEntry(file, date, texts, fields) }); }
+    catch (err) { res.status(500).json({ error: safeError(err) }); }
+  };
+}
+
 // Cypher2SQL history: one NDJSON line per run { date, cypher, sql, count } (cypher / sql base64, v:2), shared by the admins like the
 // SQL history. count = rows returned by the SQL query.
 const C2S_HISTORY_FILE = path.join(__dirname, 'cypher2sql_history.tsv');
@@ -4827,6 +4861,11 @@ app.get('/api/sql/history', dbLimiter, authMiddleware, (req, res) => {
     res.status(500).json({ error: safeError(err) });
   }
 });
+
+app.post('/api/cypher/history/delete', dbLimiter, authMiddleware, _historyDeleteRoute(HISTORY_FILE, ['query']));
+app.post('/api/sql/history/delete', dbLimiter, authMiddleware, adminMiddleware, _historyDeleteRoute(SQL_HISTORY_FILE, ['query']));
+app.post('/api/cypher2sql/history/delete', dbLimiter, authMiddleware, adminMiddleware, _historyDeleteRoute(C2S_HISTORY_FILE, ['cypher', 'sql']));
+app.post('/api/sql2cypher/history/delete', dbLimiter, authMiddleware, adminMiddleware, _historyDeleteRoute(S2C_HISTORY_FILE, ['sql', 'cypher']));
 
 app.post('/api/sql/history', dbLimiter, authMiddleware, (req, res) => {
   if (req.user.role !== 'admin') {
