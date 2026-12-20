@@ -1801,6 +1801,12 @@ function _acAccept(ta, item) {
   if (item.kind === 'label' || item.kind === 'propkey') {
     // back up over word chars
     while (tokenStart > 0 && /[\w]/.test(val[tokenStart - 1])) tokenStart--;
+    if (item.kind === 'propkey') {
+      // a name typed after an opening backtick may contain spaces
+      var bt = tokenStart;
+      while (bt > 0 && /[\w ]/.test(val[bt - 1])) bt--;
+      if (bt > 0 && val[bt - 1] === '`') tokenStart = bt - 1;
+    }
   } else if (item.kind === 'reltype') {
     while (tokenStart > 0 && /[\w]/.test(val[tokenStart - 1])) tokenStart--;
   } else {
@@ -1808,6 +1814,11 @@ function _acAccept(ta, item) {
     while (tokenStart > 0 && /[A-Za-z_]/.test(val[tokenStart - 1])) tokenStart--;
   }
   var insert = item.text;
+  // names that are not plain identifiers (spaces, dashes, leading digit...) must be backtick-quoted
+  if (item.kind !== 'keyword' && !/^[A-Za-z_]\w*$/.test(insert)) {
+    insert = '`' + insert.replace(/`/g, '``') + '`';
+    if (val[pos] === '`') pos++;   // swallow an already-typed closing backtick
+  }
   ta.value = val.substring(0, tokenStart) + insert + val.substring(pos);
   ta.selectionStart = ta.selectionEnd = tokenStart + insert.length;
   _acHide();
@@ -1863,7 +1874,7 @@ function _acTrigger(ta) {
   var mRel   = before.match(/\[(?:[^\[\]]*[:|])?\s*([\w]*)$/);
 
   // Context: after . or { → property key
-  var mProp  = before.match(/[\w\)}\]]\.([\w]*)$/) || before.match(/\{[^{}]*([\w]*)$/);
+  var mProp  = before.match(/\.`([\w ]*)$/) || before.match(/[\w\)}\]`]\.([\w]*)$/) || before.match(/\{[^{}]*`([\w ]*)$/) || before.match(/\{[^{}]*([\w]*)$/);
 
   // Generic word at cursor → keywords
   var mWord  = before.match(/(?:^|[\s,])([A-Za-z_][\w ]*)$/);
@@ -1904,7 +1915,7 @@ function _acTrigger(ta) {
         .map(function(l) { return { text: l, kind: 'label' }; });
     } else if (mProp) {
       // property key context
-      typed = mProp[1] || '';
+      typed = (mProp[1] || '').replace(/^\s+/, '');
       var pool = schema ? schema.propKeys : [];
       suggestions = pool
         .filter(function(k) { return k.toLowerCase().startsWith(typed.toLowerCase()); })
@@ -2044,8 +2055,10 @@ function _stripCypherStrings(text) {
     var c = text[i], prev = i > 0 ? text[i-1] : '';
     if (!inD && !inB && c === "'") { inS = !inS; out += ' '; continue; }
     if (!inS && !inB && c === '"') { inD = !inD; out += ' '; continue; }
-    if (!inS && !inD && c === '`') { inB = !inB; out += ' '; continue; }
-    out += (inS || inD || inB) ? ' ' : c;
+    // a backtick-quoted name (r.`Assertion confidence`) is one identifier: keep it as word characters,
+    // not blanks, so the checks do not see "r." followed by a space
+    if (!inS && !inD && c === '`') { inB = !inB; out += 'x'; continue; }
+    out += inB ? 'x' : (inS || inD) ? ' ' : c;
   }
   return out;
 }
@@ -9643,6 +9656,52 @@ function _chHighlight(text, term) {
   return escaped.replace(re, '<mark class="ch-hit">$1</mark>');
 }
 
+// "Action" button of the history dialogs: a small popup menu with Reopen and Delete.
+function _histActionButton(onReopen, onDelete, reopenTitle) {
+  var btn = document.createElement('button');
+  btn.textContent = 'Action \u25BE';
+  btn.style.cssText = 'background:#252a40;border:1px solid #3a4060;border-radius:5px;color:#a0b0d0;font-size:12px;padding:3px 9px;cursor:pointer';
+  btn.addEventListener('click', function(e) {
+    e.stopPropagation();
+    var old = document.getElementById('hist-action-menu');
+    if (old) old.remove();
+    var menu = document.createElement('div');
+    menu.id = 'hist-action-menu';
+    var r = btn.getBoundingClientRect();
+    menu.style.cssText = 'position:fixed;z-index:99999;min-width:' + Math.max(90, Math.round(r.width)) + 'px;left:' + Math.round(r.left) + 'px;top:' + Math.round(r.bottom + 2) + 'px;background:#1a1f35;border:1px solid #3a4060;border-radius:6px;box-shadow:0 6px 18px rgba(0,0,0,.5);padding:3px 0';
+    [['Reopen', onReopen, '#c8d0e8', reopenTitle || ''], ['Delete', onDelete, '#ff8a8a', 'Remove this entry from the history']].forEach(function(o) {
+      var it = document.createElement('div');
+      it.textContent = o[0]; it.title = o[3];
+      it.style.cssText = 'padding:5px 14px;font-size:12px;cursor:pointer;color:' + o[2];
+      it.addEventListener('mouseover', function() { it.style.background = '#2a3050'; });
+      it.addEventListener('mouseout',  function() { it.style.background = 'transparent'; });
+      it.addEventListener('mousedown', function(ev) { ev.preventDefault(); });
+      it.addEventListener('click', function() { menu.remove(); o[1](); });
+      menu.appendChild(it);
+    });
+    document.body.appendChild(menu);
+    var close = function(ev) {
+      if (menu.contains(ev.target)) return;
+      menu.remove(); document.removeEventListener('mousedown', close, true);
+    };
+    setTimeout(function() { document.addEventListener('mousedown', close, true); }, 0);
+  });
+  return btn;
+}
+
+// Deletes one history entry on the server, then drops it from the dialog's row list and redraws.
+async function _histDelete(url, payload, getRows, row, rerender) {
+  if (!window.confirm('Delete this entry from the history?')) return;
+  try {
+    await api(url, payload);
+    var arr = getRows(), i = arr.indexOf(row);
+    if (i >= 0) arr.splice(i, 1);
+    rerender();
+  } catch (e) {
+    alert('Could not delete: ' + (e.message || e));
+  }
+}
+
 function _chRender() {
   var status = document.getElementById('cypher-history-status');
   var tbody  = document.getElementById('cypher-history-tbody');
@@ -9724,15 +9783,10 @@ function _chRender() {
     // "Reopen" button: loads the query into the Cypher editor (same as clicking the query text)
     var tdReopen = document.createElement('td');
     tdReopen.style.cssText = 'white-space:nowrap;padding:5px 6px;border-bottom:1px solid #2a3050;text-align:center;vertical-align:top';
-    var reopenBtn = document.createElement('button');
-    reopenBtn.textContent = 'Reopen';
-    reopenBtn.title = 'Load this query into the Cypher editor';
-    reopenBtn.style.cssText = 'background:#252a40;border:1px solid #3a4060;border-radius:5px;color:#a0b0d0;font-size:12px;padding:3px 9px;cursor:pointer';
-    reopenBtn.addEventListener('click', function() {
-      _chCloseModal();
-      showCypherEditor(r.query);
-    });
-    tdReopen.appendChild(reopenBtn);
+    tdReopen.appendChild(_histActionButton(
+      function() { _chCloseModal(); showCypherEditor(r.query); },
+      function() { _histDelete('/api/cypher/history/delete', { date: r.date, query: r.query }, function() { return _chAllRows; }, r, _chRender); },
+      'Load this query into the Cypher editor'));
 
     // "Open in" dropdown
     var tdOpen = document.createElement('td');
@@ -9972,9 +10026,17 @@ function _shRender() {
       if (ta) ta.value = r.query;
     });
 
+    var tdAct = document.createElement('td');
+    tdAct.style.cssText = 'white-space:nowrap;padding:5px 6px;border-bottom:1px solid #2a3050;text-align:center;vertical-align:top';
+    tdAct.appendChild(_histActionButton(
+      function() { tdQuery.click(); },
+      function() { _histDelete('/api/sql/history/delete', { date: r.date, query: r.query }, function() { return _shAllRows; }, r, _shRender); },
+      'Load this query into the SQL editor'));
+
     tr.appendChild(tdDate);
     tr.appendChild(tdCount);
     tr.appendChild(tdQuery);
+    tr.appendChild(tdAct);
     tbody.appendChild(tr);
   });
 }
@@ -27894,11 +27956,9 @@ function _c2hRender() {
       return td;
     };
     var tdReopen = cell('white-space:nowrap;text-align:center;padding:5px 6px');
-    var rb = document.createElement('button');
-    rb.textContent = 'Reopen'; rb.title = 'Load the Cypher and SQL into Cypher2SQL';
-    rb.style.cssText = 'background:#252a40;border:1px solid #3a4060;border-radius:5px;color:#a0b0d0;font-size:12px;padding:3px 9px;cursor:pointer';
-    rb.addEventListener('click', load);
-    tdReopen.appendChild(rb);
+    tdReopen.appendChild(_histActionButton(load,
+      function() { _histDelete('/api/cypher2sql/history/delete', { date: r.date, cypher: r.cypher, sql: r.sql }, function() { return _c2hRows; }, r, _c2hRender); },
+      'Load the Cypher and SQL into Cypher2SQL'));
     var tdOpen = cell('white-space:nowrap;text-align:center');
     var sel = document.createElement('select');
     sel.style.cssText = 'background:#1a1f35;border:1px solid #3a4060;border-radius:5px;color:#c8d0e8;font-size:12px;padding:3px 8px;cursor:pointer;outline:none';
@@ -28024,11 +28084,9 @@ function _s2hRender() {
       return td;
     };
     var tdReopen = cell('white-space:nowrap;text-align:center;padding:5px 6px');
-    var rb = document.createElement('button');
-    rb.textContent = 'Reopen'; rb.title = 'Load the SQL and Cypher into SQL2Cypher';
-    rb.style.cssText = 'background:#252a40;border:1px solid #3a4060;border-radius:5px;color:#a0b0d0;font-size:12px;padding:3px 9px;cursor:pointer';
-    rb.addEventListener('click', load);
-    tdReopen.appendChild(rb);
+    tdReopen.appendChild(_histActionButton(load,
+      function() { _histDelete('/api/sql2cypher/history/delete', { date: r.date, sql: r.sql, cypher: r.cypher }, function() { return _s2hRows; }, r, _s2hRender); },
+      'Load the SQL and Cypher into SQL2Cypher'));
     var tdOpen = cell('white-space:nowrap;text-align:center');
     var sel = document.createElement('select');
     sel.style.cssText = 'background:#1a1f35;border:1px solid #3a4060;border-radius:5px;color:#c8d0e8;font-size:12px;padding:3px 8px;cursor:pointer;outline:none';
