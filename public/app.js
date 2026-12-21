@@ -1741,6 +1741,9 @@ async function reloadDatabaseSchema() {
       _rc.relTypes = [];
       _rc.propKeys = [];
       _applySchemaToRc(d);
+      // the server dropped its cached Source list too: drop the one held here and read it again
+      _allSources = [];
+      _loadSources();
       note.textContent = 'Schema reloaded: ' + d.labels.length + ' labels, ' + d.relTypes.length +
                          ' relation types, ' + d.propKeys.length + ' property keys.';
     } else {
@@ -17082,6 +17085,49 @@ function rcDeleteProperty(pid) {
   rcScheduleRelIdCalc();
 }
 
+// Hover tooltip with the whole text of a value that is cut off with '...': shown at once (the browser's own title
+// tooltip is delayed, and it cuts very long text), wraps long text and keeps its line breaks.
+function _attachLongTip(el, text) {
+  if (!el) return;
+  var tip = null;
+  function hide() { var t = document.getElementById('long-value-tip'); if (t) t.remove(); }
+  function place(ev) {
+    var t = document.getElementById('long-value-tip'); if (!t) return;
+    var x = ev.clientX + 14, y = ev.clientY + 16;
+    var w = t.offsetWidth, h = t.offsetHeight;
+    if (x + w > window.innerWidth - 8) x = Math.max(8, window.innerWidth - w - 8);
+    if (y + h > window.innerHeight - 8) y = Math.max(8, ev.clientY - h - 12);
+    t.style.left = x + 'px'; t.style.top = y + 'px';
+  }
+  el.addEventListener('mouseenter', function(ev) {
+    if (el.scrollWidth <= el.clientWidth + 1) return;   // the whole value is already visible
+    hide();
+    tip = document.createElement('div');
+    tip.id = 'long-value-tip';
+    tip.style.cssText = 'position:fixed;z-index:99999;max-width:560px;max-height:60vh;overflow:hidden;padding:8px 10px;'
+      + 'background:#1a1f35;color:#e0e4f4;border:1px solid #4f8ef7;border-radius:6px;font-size:12px;line-height:1.45;'
+      + 'white-space:pre-wrap;word-break:break-word;box-shadow:0 6px 24px rgba(0,0,0,.6);pointer-events:none';
+    var full = typeof text === 'function' ? String(text()) : text;
+    tip.textContent = full.length > 6000 ? full.slice(0, 6000) + '\n\u2026 (' + (full.length - 6000) + ' more characters)' : full;
+    document.body.appendChild(tip);
+    place(ev);
+  });
+  el.addEventListener('mousemove', place);
+  el.addEventListener('mouseleave', hide);
+}
+
+// Footers of the Create/Edit relation dialogs: RelationID(s) and URN are cut off with '...' when long. The text is
+// read when the mouse enters, because it changes while the dialog is used.
+(function() {
+  ['rcp-old-rel-id', 'rcp-rel-id', 'rcp-edge-urn', 'rc-rel-id'].forEach(function(id) {
+    var code = document.getElementById(id);
+    var row = code && code.parentElement;
+    if (!row) return;
+    row.removeAttribute('title');   // the browser's delayed tooltip would show on top of ours
+    _attachLongTip(row, function() { return row.textContent.replace(/\s+/g, ' ').trim(); });
+  });
+})();
+
 function rcRenderProps() {
   var c = document.getElementById('rc-props');
   if (!_rc.props.length) {
@@ -17093,10 +17139,12 @@ function rcRenderProps() {
     var row = document.createElement('div');
     row.style.cssText = 'display:flex;align-items:center;gap:8px;padding:4px 2px;border-bottom:1px solid #1a2040';
     row.innerHTML =
-      '<div style="font-size:12px;color:#7a8099;min-width:130px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="' + escHtml(p.key) + '">' + escHtml(p.key) + '</div>' +
-      '<div style="flex:1;font-size:13px;color:#c0c4d4;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="' + escHtml(String(p.value)) + '">' + escHtml(String(p.value)) + '</div>' +
+      '<div class="rc-prop-key" style="font-size:12px;color:#7a8099;min-width:130px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + escHtml(p.key) + '</div>' +
+      '<div class="rc-prop-val" style="flex:1;font-size:13px;color:#c0c4d4;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + escHtml(String(p.value)) + '</div>' +
       '<button onclick="rcDeleteProperty(' + p.id + ')" title="Remove" ' +
         'style="background:none;border:none;color:#8a2020;font-size:17px;cursor:pointer;line-height:1;padding:0 2px;flex-shrink:0">×</button>';
+    _attachLongTip(row.querySelector('.rc-prop-key'), String(p.key));
+    _attachLongTip(row.querySelector('.rc-prop-val'), String(p.value));
     c.appendChild(row);
   });
 }
@@ -18021,9 +18069,11 @@ function rcPairRenderProps() {
     var row = document.createElement('div');
     row.style.cssText = 'display:flex;align-items:center;gap:8px;padding:4px 2px;border-bottom:1px solid #1a2040';
     row.innerHTML =
-      '<div style="font-size:12px;color:#7a8099;min-width:130px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + escHtml(p.key) + '</div>'
-      + '<div style="flex:1;font-size:13px;color:#c0c4d4;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + escHtml(String(p.value)) + '</div>'
+      '<div class="rc-prop-key" style="font-size:12px;color:#7a8099;min-width:130px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + escHtml(p.key) + '</div>'
+      + '<div class="rc-prop-val" style="flex:1;font-size:13px;color:#c0c4d4;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + escHtml(String(p.value)) + '</div>'
       + '<button onclick="rcPairDeleteProperty(' + p.id + ')" style="background:none;border:none;color:#8a2020;font-size:17px;cursor:pointer;line-height:1;padding:0 2px;flex-shrink:0">×</button>';
+    _attachLongTip(row.querySelector('.rc-prop-key'), String(p.key));
+    _attachLongTip(row.querySelector('.rc-prop-val'), String(p.value));
     c.appendChild(row);
   });
 }
