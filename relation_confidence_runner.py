@@ -26,7 +26,7 @@ if HERE not in sys.path:
 def run(APIconfig: dict, rel_types: list):
     from ResnetGraph.ElsevierAPI.api.EmbioPSG_API.PSnx2Neo4j import neo4j_nx
 
-    neo4j = neo4j_nx(APIconfig)
+    neo4j = neo4j_nx(APIconfig, connect_postgres=False)   # reads and writes Neo4j only
     report = []
     total_start = time.time()
     for i, rel_type in enumerate(rel_types, 1):
