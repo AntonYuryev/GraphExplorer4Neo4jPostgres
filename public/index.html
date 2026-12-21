@@ -530,6 +530,7 @@
       <div id="sql-results" style="max-height:70vh;overflow:auto;font-size:12px"></div>
       <div class="modal-actions" style="margin-top:12px">
         <button class="btn-ghost" onclick="document.getElementById('sql-modal').style.display='none'">Close</button>
+        <button class="btn-ghost" onclick="askLlmAboutSql('sql-input')" title="Send this SQL to the AI chat (LLM tab): add your question there and press Send">Ask LLM</button>
         <button class="btn-primary" onclick="runSqlQuery()">▶ Run</button>
       </div>
     </div>
@@ -672,6 +673,7 @@
       <div class="modal-actions" style="margin-top:12px">
         <button class="btn-ghost" onclick="document.getElementById('s2c-modal').style.display='none'">Close</button>
         <button class="btn-ghost" onclick="openSql2CypherHistory()" title="Earlier SQL / Cypher queries">History</button>
+        <button class="btn-ghost" onclick="askLlmAboutSql('s2c-input')" title="Send this SQL to the AI chat (LLM tab): add your question there and press Send">Ask LLM</button>
         <button class="btn-primary" id="s2c-run-btn" onclick="runSql2Cypher()" title="Run the SQL query. With a Cypher query in the second box: run it with the ids found ({NodeIDs} / {RelationIDs}). With that box empty: load the relations / nodes found by the SQL query into the graph">▶ Run</button>
       </div>
     </div>
@@ -710,6 +712,7 @@
         <button class="btn-ghost" onclick="openCypher2SqlHistory()" title="Earlier Cypher + SQL pairs">History</button>
         <button class="btn-ghost" id="c2s-csv-btn" style="display:none" onclick="cypher2SqlDownloadCsv()">Download CSV</button>
         <button class="btn-ghost" onclick="closeCypher2SqlDialog()">Close</button>
+        <button class="btn-ghost" onclick="askLlmAboutSql('c2s-sql')" title="Send this SQL to the AI chat (LLM tab): add your question there and press Send">Ask LLM</button>
         <button class="btn-primary" id="c2s-run-btn" onclick="runCypher2Sql()">&#9654; Run</button>
       </div>
     </div>
@@ -2621,6 +2624,7 @@
           <option value="pui">PUI</option>
           <option value="embase">EMBASE</option>
           <option value="nct_id">NCT ID</option>
+          <option value="source">Source</option>
         </select>
         <input type="text" id="rc-find-value" placeholder="value" title="Reference identifier value"
           style="flex:1;min-width:120px;background:#1a2040;border:1px solid #2a3050;border-radius:4px;color:#c0c4d4;padding:3px 6px;font-size:12px"
@@ -2707,6 +2711,7 @@
               <option value="pui">PUI</option>
               <option value="embase">EMBASE</option>
               <option value="nct_id">NCT ID</option>
+              <option value="source">Source</option>
             </select>
             <input type="text" id="rcp-find-value" placeholder="value" title="Reference identifier value"
               style="flex:1;min-width:120px;background:#1a2040;border:1px solid #2a3050;border-radius:4px;color:#c0c4d4;padding:3px 6px;font-size:12px"
