@@ -167,6 +167,11 @@ async function agentSend() {
     console.log('[agentSend] Empty message, aborting');
     return;
   }
+  // Typed after 'Ask LLM' in an SQL editor: whatever else the user asked, the SQL the LLM suggests must be for Postgres
+  if (_agentSqlAskPending) {
+    _agentSqlAskPending = false;
+    if (_agentCurrentMode === 'llm') msg += '\n\nNote: the database is PostgreSQL, so any SQL you suggest must be valid PostgreSQL SQL.';
+  }
   // Build graph chat: the text is a pathway description; the graph opens in a new graph tab (no LLM call)
   if (_agentCurrentMode === 'buildgraph') {
     input.value = '';
@@ -345,6 +350,27 @@ async function agentSend() {
     sendBtn.disabled = false;
     if (thinking) thinking.style.display = 'none';
   }
+}
+
+
+// ── 'Ask LLM' button of the SQL editors (Database → SQL editor, SQL2Cypher, Cypher2SQL) ──────────────────
+// Puts the SQL of the editor into the input of the AI chat (LLM tab: general knowledge, no graph context) and opens the chat.
+// The user adds questions or comments and presses Send; the request then carries the note that the SQL must be for Postgres.
+var _agentSqlAskPending = false;
+function askLlmAboutSql(editorId) {
+  var ed = document.getElementById(editorId);
+  var sql = ed ? String(ed.value || '').trim() : '';
+  switchAgentMode('llm');
+  if (!_agentPanelOpen) toggleAgenticPanel();
+  var input = document.getElementById('agent-input');
+  if (!input) return;
+  var block = 'My Postgres SQL query:\n```sql\n' + sql + '\n```\n\n';
+  input.value = (input.value.trim() ? input.value.replace(/\s+$/, '') + '\n\n' : '') + block;
+  input.rows = 8;
+  _agentSqlAskPending = true;
+  input.focus();
+  input.setSelectionRange(input.value.length, input.value.length);
+  input.scrollTop = input.scrollHeight;
 }
 
 // ── Reference merging ───────────────────────────────────────────────────────
