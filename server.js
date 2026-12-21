@@ -6967,6 +6967,10 @@ const PG_COUNTS_STEP = { id: 'pg-counts', num: 0, short: 'Postgres counts', name
 // Second row of Database -> Refresh Reference count (not part of Database -> Curate): relations that are only in Neo4j and were
 // merged by GraphCurator got list-valued counts, which are replaced by the sum of the list. Runs after the Postgres update so
 // that every relation Postgres knows already has its integer count and only the leftovers are touched.
+// Third row of Database -> Update relations: Neo4j relation property "Bibliometric credibility" = scopus_data.relation_score (Postgres),
+// joined to the relations through reference.id = RelationID and reference.unique_id = scopus_data.reference_id. Run by curation_runner.py (operation 'bibliometric').
+const BIB_CRED_STEP = { id: 'bib-cred', num: 0, short: 'Bibliometric credibility', label: 'relations updated', refcountOnly: true,
+  name: 'Annotate relations with "Bibliometric credibility" from the Postgres scopus_data.relation_score column' };
 const SUM_LISTS_STEP = {
   id: 'sum-lists', num: 0, short: 'Sum list counts', label: 'relations converted', refcountOnly: true,
   name: 'Convert list-valued RelationNumberOfReferences and RelationNumberOfSentences to integers (sum of the list)',
@@ -7029,13 +7033,13 @@ function _pushCurateMsg(job, line) {
 // curation_runner.py the way Import RNEF starts rnef_import_runner.py: the neo4j_nx instance is built from the
 // current user's own Neo4j/Postgres settings (APIconfig), passed through a private job file that the runner deletes
 // as soon as it has read it. Whatever the Python code prints becomes the run's messages.
-function _curateStepUpdateRefcount(job, username) {
+function _curateStepUpdateRefcount(job, username, operation) {
   return new Promise((resolve, reject) => {
     let apiConfig;
     try { apiConfig = _buildImportApiConfig(username); } catch (e) { return reject(e); }
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'curatejob-'));
     const jobFile = path.join(tmpDir, 'job.json');
-    fs.writeFileSync(jobFile, JSON.stringify({ APIconfig: apiConfig, only_greater: job.onlyGreater !== false, update_props: !!job.updateProps }), { mode: 0o600 });
+    fs.writeFileSync(jobFile, JSON.stringify({ APIconfig: apiConfig, only_greater: job.onlyGreater !== false, update_props: !!job.updateProps, operation: operation || 'refcount' }), { mode: 0o600 });
     const cleanup = () => { try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (e) {} };
 
     const child = spawn(PYTHON_CMD, ['-u', CURATION_RUNNER, jobFile],
@@ -7284,6 +7288,8 @@ async function _runCurate(job, selected, neo) {
       try {
         if (step.id === PG_COUNTS_STEP.id) {
           await _curateStepUpdateRefcount(job, job.username);
+        } else if (step.id === BIB_CRED_STEP.id) {
+          await _curateStepUpdateRefcount(job, job.username, 'bibliometric');
         } else {
           if (step.id === SUM_LISTS_STEP.id) await _curateReportListCounts(job, neo);
           const session = neo.driver.session({ database: neo.database });
@@ -7369,7 +7375,7 @@ app.get('/api/curate/steps', dbLimiter, authMiddleware, (req, res) => {
   if (req.user.role !== 'admin') return res.status(403).json({ error: 'Admin only' });
   try {
     const steps = _loadCuratorSteps().map(s => ({ id: s.id, num: s.num, name: s.name, label: s.label }));
-    res.json({ steps: [PG_COUNTS_STEP, SUM_LISTS_STEP].concat(steps).map(({ query, ...s }) => s), file: path.relative(__dirname, GRAPH_CURATOR_FILE) });
+    res.json({ steps: [PG_COUNTS_STEP, SUM_LISTS_STEP, BIB_CRED_STEP].concat(steps).map(({ query, ...s }) => s), file: path.relative(__dirname, GRAPH_CURATOR_FILE) });
   } catch (e) {
     res.status(500).json({ error: 'Cannot read GraphCurator.cypher: ' + e.message });
   }
@@ -7381,15 +7387,15 @@ app.post('/api/curate/start', dbLimiter, authMiddleware, (req, res) => {
   const existing = _userCurateJobs.get(username);
   if (existing && existing.running) return res.status(409).json({ error: 'A curation run is already in progress for your account.' });
   let all;
-  try { all = [PG_COUNTS_STEP, SUM_LISTS_STEP].concat(_loadCuratorSteps()); }
+  try { all = [PG_COUNTS_STEP, SUM_LISTS_STEP, BIB_CRED_STEP].concat(_loadCuratorSteps()); }
   catch (e) { return res.status(500).json({ error: 'Cannot read GraphCurator.cypher: ' + e.message }); }
   // mode 'refcount' (Database -> Refresh Reference count): the Postgres-counts step (only_greater = False) and/or the
   // sum-lists step, as selected; mode 'curate' never runs the sum-lists step
   const mode = (req.body || {}).mode === 'refcount' ? 'refcount' : 'curate';
   const asked = new Set(Array.isArray((req.body || {}).steps) ? req.body.steps.map(String) : []);
   const wanted = mode === 'refcount'
-    ? new Set([PG_COUNTS_STEP.id, SUM_LISTS_STEP.id].filter(id => asked.has(id)))
-    : new Set([...asked].filter(id => id !== SUM_LISTS_STEP.id));
+    ? new Set([PG_COUNTS_STEP.id, SUM_LISTS_STEP.id, BIB_CRED_STEP.id].filter(id => asked.has(id)))
+    : new Set([...asked].filter(id => id !== SUM_LISTS_STEP.id && id !== BIB_CRED_STEP.id));
   const selected = all.filter(s => wanted.has(s.id));
   if (!selected.length) return res.status(400).json({ error: 'Select at least one step.' });
   if (!req.neo4j || !req.neo4j.driver) return res.status(400).json({ error: 'Neo4j connection is not configured.' });
@@ -7410,7 +7416,7 @@ app.post('/api/curate/start', dbLimiter, authMiddleware, (req, res) => {
   } catch (e) { job.logPath = null; console.warn('[curate] cannot create log file:', e.message); }
   _userCurateJobs.set(username, job);
   if (job.logPath) _pushCurateMsg(job, `Log file: ${job.logPath}`);
-  if (mode === 'refcount') _pushCurateMsg(job, 'Update relations: counts use only_greater=False (every relation whose sentence count differs from Postgres is updated); Source, Effect, CellType, ... are copied from the Postgres references (single value -> list when a second value appears; existing values are not duplicated); list-valued counts are then summed to integers');
+  if (mode === 'refcount') _pushCurateMsg(job, 'Update relations: counts use only_greater=False (every relation whose sentence count differs from Postgres is updated); Source, Effect, CellType, ... are copied from the Postgres references (single value -> list when a second value appears; existing values are not duplicated); list-valued counts are then summed to integers; "Bibliometric credibility" (scopus_data.relation_score) is written when that step is selected');
   _pushCurateMsg(job, `Selected ${selected.length} step(s): ${selected.map(s => s.num ? 'Step ' + s.num : s.short).join(', ')}`);
   res.json({ started: true, selected: selected.length });
   _runCurate(job, selected, req.neo4j);   // not awaited: runs on the server, independent of the browser
@@ -7571,6 +7577,52 @@ app.get('/api/relation-citation/reltypes', dbLimiter, authMiddleware, async (req
     if (!schema) return res.status(503).json({ error: 'Schema not available yet' });
     const relTypes = (schema.relTypes || []).filter(t => !RELATION_CITATION_SKIP.has(String(t).toLowerCase()));
     res.json({ relTypes });
+  } catch (e) { res.status(500).json({ error: safeError(e) }); }
+});
+
+// Distribution of CitationEnrichement per relation type, as histogram counts (the browser normalises them to probability density).
+// All types share one x range: from the lowest value to the highest 99th percentile, so that a few outliers do not squash the curves.
+app.post('/api/relation-citation/distribution', dbLimiter, authMiddleware, async (req, res) => {
+  if (req.user.role !== 'admin') return res.status(403).json({ error: 'Admin only' });
+  if (!req.neo4j || !req.neo4j.driver) return res.status(400).json({ error: 'Neo4j connection is not configured.' });
+  try {
+    const schema = await _fetchSchemaForConn(req.neo4j.driver, req.neo4j.database, req.neo4j.url);
+    const known = new Set((schema && schema.relTypes) || []);
+    const asked = Array.isArray((req.body || {}).relTypes) ? req.body.relTypes.map(String) : [];
+    const relTypes = asked.filter(t => known.has(t) && !RELATION_CITATION_SKIP.has(t.toLowerCase()));   // names go into Cypher: schema types only
+    if (!relTypes.length) return res.status(400).json({ error: 'Select at least one relation type.' });
+    const bins = Math.max(10, Math.min(400, parseInt((req.body || {}).bins, 10) || 100));
+    const num = v => (v && typeof v.toNumber === 'function') ? v.toNumber() : Number(v);
+    const run = async (query, params) => {
+      const session = req.neo4j.driver.session({ database: req.neo4j.database, defaultAccessMode: 'READ' });
+      try { return (await session.run(query, params)).records; } finally { await session.close(); }
+    };
+    const stats = await Promise.all(relTypes.map(async t => {
+      const q = 'MATCH ()-[r:`' + t.replace(/`/g, '``') + '`]->() WHERE r.CitationEnrichement IS NOT NULL ' +
+                'WITH toFloat(r.CitationEnrichement) AS v RETURN count(v) AS n, min(v) AS lo, max(v) AS hi, percentileCont(v, 0.99) AS p99';
+      const rec = (await run(q, {}))[0];
+      return { type: t, n: num(rec.get('n')), lo: num(rec.get('lo')), hi: num(rec.get('hi')), p99: num(rec.get('p99')) };
+    }));
+    const withData = stats.filter(s => s.n > 0);
+    if (!withData.length) return res.status(404).json({ error: 'None of the selected relation types has a CitationEnrichement. Run Relation Citation enrichment first.' });
+    let lo = Math.min.apply(null, withData.map(s => s.lo));
+    let hi = Math.max.apply(null, withData.map(s => s.p99));
+    if (!(hi > lo)) hi = Math.max.apply(null, withData.map(s => s.hi));
+    if (!(hi > lo)) hi = lo + 1;
+    const zlo = Number((req.body || {}).lo), zhi = Number((req.body || {}).hi);   // zoom: the browser asks for a narrower window, with the same number of bins
+    if (Number.isFinite(zlo) && Number.isFinite(zhi) && zhi > zlo) { lo = zlo; hi = zhi; }
+    const w = (hi - lo) / bins;
+    const series = await Promise.all(stats.map(async s => {
+      const counts = new Array(bins).fill(0);
+      if (s.n > 0) {
+        const q = 'MATCH ()-[r:`' + s.type.replace(/`/g, '``') + '`]->() WHERE r.CitationEnrichement IS NOT NULL AND toFloat(r.CitationEnrichement) >= $lo AND toFloat(r.CitationEnrichement) <= $hi ' +
+                  'WITH toInteger(floor((toFloat(r.CitationEnrichement) - $lo) / $w)) AS b RETURN b, count(*) AS c';
+        (await run(q, { lo, hi, w })).forEach(rec => { const b = Math.min(bins - 1, Math.max(0, num(rec.get('b')))); counts[b] += num(rec.get('c')); });
+      }
+      const inRange = counts.reduce((a, c) => a + c, 0);
+      return { type: s.type, n: s.n, above: s.n - inRange, min: s.lo, max: s.hi, counts };
+    }));
+    res.json({ lo, hi, bins, series });
   } catch (e) { res.status(500).json({ error: safeError(e) }); }
 });
 
