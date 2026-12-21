@@ -9340,7 +9340,7 @@ async function runQuery(mergeIntoExisting) {
  * @param {number} tabIdx      index of that tab at query time
  */
 // kind = 'table' for a query whose result is a table (no graph); the name is then kept on the tab only.
-async function _nameGraphFromCypher(cypher, tabId, tabIdx, kind) {
+async function _nameGraphFromCypher_(cypher, tabId, tabIdx, kind) {
   var isTable = kind === 'table';
   // LLM config lives server-side (users.json) — no client-side model_name check needed.
   var prompt =
@@ -9440,7 +9440,7 @@ function _tabHasDefaultName(tabIdx) {
 // Asks the LLM for a short name describing an Explore-derived graph and writes
 // it to the tab.  Only renames tabs whose name is still a default placeholder.
 // `description` is a human-readable string summarising the Explore action.
-async function _nameTabFromExplore(description, tabId, tabIdx) {
+async function _nameTabFromExplore_(description, tabId, tabIdx) {
   if (!description) return;
 
   var prompt =
@@ -9487,6 +9487,32 @@ async function _nameTabFromExplore(description, tabId, tabIdx) {
       await new Promise(function(res) { setTimeout(res, RETRY_MS); });
     }
   }
+}
+
+// The tab shows a placeholder while the LLM is asked for a name. Whatever way the naming ends (no name returned, an
+// error, the service not coming up, the user moving on), the tab must not keep the placeholder: put the name it had back.
+var NAMING_PLACEHOLDER = '⏳ Naming…';
+function _tabNameById(tabId) {
+  var t = tabs.find(function(x) { return x.id === tabId; });
+  return t ? (t.name || '') : null;
+}
+function _restoreNamingPlaceholder(tabId, fallback) {
+  var idx = tabs.findIndex(function(t) { return t.id === tabId; });
+  if (idx < 0 || (tabs[idx].name || '') !== NAMING_PLACEHOLDER) return;
+  if (idx === activeTabIdx) { updateCurrentTabName(fallback); }
+  else { tabs[idx].name = fallback; renderTabBar(); }
+}
+async function _nameGraphFromCypher(cypher, tabId, tabIdx, kind) {
+  var prev = _tabNameById(tabId);
+  if (!prev || prev === NAMING_PLACEHOLDER) prev = cypher.length > 40 ? cypher.substring(0, 40) + '…' : cypher;
+  try { return await _nameGraphFromCypher_(cypher, tabId, tabIdx, kind); }
+  finally { _restoreNamingPlaceholder(tabId, prev); }
+}
+async function _nameTabFromExplore(description, tabId, tabIdx) {
+  var prev = _tabNameById(tabId);
+  if (!prev || prev === NAMING_PLACEHOLDER) prev = 'Pathway';
+  try { return await _nameTabFromExplore_(description, tabId, tabIdx); }
+  finally { _restoreNamingPlaceholder(tabId, prev); }
 }
 
 // ─── Cypher history ────────────────────────────────────────────────────────────
