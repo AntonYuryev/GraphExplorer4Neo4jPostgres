@@ -3561,9 +3561,16 @@ app.get('/api/schema/columns', dbLimiter, authMiddleware, async (req, res) => {
        ORDER BY ordinal_position`,
       [req.pg.schema]
     );
+    // Not every Postgres schema has a scopus_data table: tell the client so it can say so.
+    const sd = await req.pg.pool.query(
+      `SELECT 1 FROM information_schema.tables WHERE table_schema = $1 AND table_name = 'scopus_data'`,
+      [req.pg.schema]
+    );
     res.json({
       referenceColumns: refCols.rows.map(r => r.column_name),
-      scopusColumns: Object.keys(SCOPUS_COL_SQL)
+      scopusColumns: Object.keys(SCOPUS_COL_SQL),
+      scopusTableExists: sd.rows.length > 0,
+      schema: req.pg.schema
     });
   } catch (err) {
     console.error('schema/columns error:', err.message);
