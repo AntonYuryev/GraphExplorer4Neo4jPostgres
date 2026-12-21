@@ -3119,7 +3119,7 @@ async function runSql2Cypher() {
     if (nNode) stash.nodeIds = idsOf.node;
     await api('/api/sql2cypher/stash-ids', stash);
 
-    var query;
+    var query, queryParts = null;
     if (cyText) {
       query = cyText.replace(/\{NodeIDs\}/g, function() { return '$s2cNodeIDs'; }).replace(/\{RelationIDs\}/g, function() { return '$s2cRelationIDs'; });
     } else {
@@ -3135,11 +3135,15 @@ async function runSql2Cypher() {
         parts.push('MATCH (a)\nWHERE a.NodeID IN $s2cNodeIDs\nOPTIONAL MATCH (a)-[r]-(b)\nWHERE b.NodeID IN $s2cNodeIDs\nRETURN a, r, b');
       }
       query = parts.join('\nUNION\n');
+      if (parts.length > 1) queryParts = parts;   // run at the same time (see runQuery), not one after the other as a UNION
     }
     setCypherQuery(query);
     _s2cStatus(foundTxt + ' \u2014 running the Cypher query\u2026', 'ok');
     document.getElementById('s2c-modal').style.display = 'none';
-    await runQuery(false);
+    // The SQL query ends with LIMIT n (n < 1000): the user asked for a small look, and counting all the relations the Cypher
+    // query matches first (a scan of every relation, slow) cannot change the outcome: run it directly.
+    var _sqlLimit = /\bLIMIT\s+(\d+)(?:\s+OFFSET\s+\d+)?\s*;?\s*$/i.exec(sql);
+    await runQuery(false, { skipCount: !!_sqlLimit && parseInt(_sqlLimit[1], 10) < 1000, parts: queryParts });
   } catch (err) {
     _s2cStatus(err.message || String(err), 'error');
   } finally {
@@ -4429,7 +4433,7 @@ function _curFmt(ms) {
   return (Math.max(0, ms) / 1000).toFixed(1) + ' s';
 }
 
-function _curStepLabel(s) { return s.num ? 'Step ' + s.num : (s.id === 'sum-lists' ? 'Sum lists' : 'Postgres'); }
+function _curStepLabel(s) { return s.num ? 'Step ' + s.num : (s.id === 'sum-lists' ? 'Sum lists' : (s.id === 'bib-cred' ? 'Bibliometric' : 'Postgres')); }
 
 function _curRenderSteps(jobSteps) {
   var box = document.getElementById('cur-steps');
@@ -4496,11 +4500,11 @@ function _curApplyMode(mode) {
   if (_CUR_DESC_CURATE === null) _CUR_DESC_CURATE = desc.innerHTML;
   document.getElementById('cur-title').textContent = refcount ? 'Database \u2192 Update relations' : 'Database \u2192 Curate';
   desc.innerHTML = refcount
-    ? 'Two steps, run together or on their own. <b>1.</b> Refreshes <code>RelationNumberOfSentences</code> and <code>RelationNumberOfReferences</code> of the Neo4j relations from Postgres (the first row of Database \u2192 Curate) <b>and copies the other relation properties</b> from the Postgres references of each relation (<code>Source, Effect, CellLineName, CellType, ChangeType, Mechanism, ModificationType, NCT_ID, Organ, Organism, QuantitativeType, Tissue</code>): a property the relation lacks is set to the value, a single value becomes a list of the old and the new value, a list gets the new value appended; a value the relation already has is never added twice. Unlike in Curate, <b>every relation whose sentence count differs from Postgres is updated</b> (<code>only_greater = False</code>), not only those whose count has grown. <b>2.</b> Relations that exist only in Neo4j and were merged by Curate may still hold <b>lists</b> in these two properties; each list is replaced by the <b>sum</b> of its values. Step 2 runs after step 1.'
+    ? 'Two steps, run together or on their own. <b>1.</b> Refreshes <code>RelationNumberOfSentences</code> and <code>RelationNumberOfReferences</code> of the Neo4j relations from Postgres (the first row of Database \u2192 Curate) <b>and copies the other relation properties</b> from the Postgres references of each relation (<code>Source, Effect, CellLineName, CellType, ChangeType, Mechanism, ModificationType, NCT_ID, Organ, Organism, QuantitativeType, Tissue</code>): a property the relation lacks is set to the value, a single value becomes a list of the old and the new value, a list gets the new value appended; a value the relation already has is never added twice. Unlike in Curate, <b>every relation whose sentence count differs from Postgres is updated</b> (<code>only_greater = False</code>), not only those whose count has grown. <b>2.</b> Relations that exist only in Neo4j and were merged by Curate may still hold <b>lists</b> in these two properties; each list is replaced by the <b>sum</b> of its values. Step 2 runs after step 1. <b>3.</b> <b>Bibliometric credibility</b>: writes the <code>Bibliometric credibility</code> property to the relations from the Postgres column <code>scopus_data.relation_score</code>, joined through <code>reference.unique_id = scopus_data.reference_id</code> and matched to the relation by <code>reference.id = RelationID</code>. <code>relation_score</code> is the same for all references of one RelationID; a relation merged by Curate, which has several RelationIDs, gets the <b>maximum</b> of them. The value is always one number; an existing value is replaced, relations that are already right are not written and relations without a score are left alone. This step is independent of the other two.'
     : _CUR_DESC_CURATE;
   document.getElementById('cur-run-btn').textContent = refcount ? 'Update' : 'Run curation';
   ['cur-all-btn', 'cur-none-btn'].forEach(function (id) { document.getElementById(id).style.display = ''; });
-  if (_curAllSteps.length) _curSteps = _curAllSteps.filter(function (s) { return refcount ? (s.id === 'pg-counts' || s.id === 'sum-lists') : s.id !== 'sum-lists'; });
+  if (_curAllSteps.length) _curSteps = _curAllSteps.filter(function (s) { return refcount ? (s.id === 'pg-counts' || s.id === 'sum-lists' || s.id === 'bib-cred') : (s.id !== 'sum-lists' && s.id !== 'bib-cred'); });
 }
 
 async function openCurateDialog(mode) {
@@ -4923,6 +4927,7 @@ async function runCurate() {
     var what = [];
     if (ids.indexOf('pg-counts') >= 0) what.push('update the properties of every Neo4j relation from Postgres (reference/sentence counts where they differ; Source, Effect, CellType, ... added as values or lists)');
     if (ids.indexOf('sum-lists') >= 0) what.push('replace list-valued RelationNumberOfSentences / RelationNumberOfReferences by the sum of the list');
+    if (ids.indexOf('bib-cred') >= 0) what.push('write Bibliometric credibility (scopus_data.relation_score) to the Neo4j relations');
     if (!confirm('Run: ' + what.join(', then ') + '?\n\nThis can take a long time on a large database.')) return;
   } else if (!confirm('Run ' + ids.length + ' curation step(s) on the current Neo4j database?\n\nThe steps merge and delete relations and cannot be undone.')) return;
   var errEl = document.getElementById('cur-error');
@@ -9194,7 +9199,21 @@ function _analyzeCypherReturn(query) {
 }
 
 
-async function runQuery(mergeIntoExisting) {
+// The results of several queries as the result of their UNION: nodes and edges once each (by id). A node returned with its
+// labels wins over a stub node the server made up for the end of an edge.
+function _mergeQueryResults(list) {
+  var nodes = new Map(), edges = new Map();
+  list.forEach(function(d) {
+    (d.nodes || []).forEach(function(n) {
+      var old = nodes.get(n.id);
+      if (!old || ((!old.labels || !old.labels.length) && n.labels && n.labels.length)) nodes.set(n.id, n);
+    });
+    (d.edges || []).forEach(function(e) { if (!edges.has(e.id)) edges.set(e.id, e); });
+  });
+  return { nodes: Array.from(nodes.values()), edges: Array.from(edges.values()) };
+}
+
+async function runQuery(mergeIntoExisting, opts) {   // opts.skipCount: run without counting the matching relations first (SQL2Cypher with a LIMIT in the SQL query)
   var query = getCypherQuery().trim();
   if (!query) return;
   currentQuery = query;
@@ -9213,7 +9232,7 @@ async function runQuery(mergeIntoExisting) {
 
     // A query that ends with LIMIT n (n < 1000) is a quick look the user sized on purpose: it can never reach the
     // "too large" threshold, so it is run directly without the (slow) count of all matching relations.
-    _skipCount = _limitVal < 1000;
+    _skipCount = _limitVal < 1000 || !!(opts && opts.skipCount);
 
     if (!_skipCount) setProgressMsg('\u23f3 Counting matching relations\u2026');
 
@@ -9226,10 +9245,14 @@ async function runQuery(mergeIntoExisting) {
                    'Authorization': authToken ? 'Bearer ' + authToken : '' },
         body: JSON.stringify({ query: query }),
       };
-      var _cRes    = await fetch('/api/graph/count-query', _countOpts);
-      var countRes = await _cRes.json().catch(function() { return {}; });
-      if (countRes && typeof countRes.edgeCount === 'number') {
-        _edgeCount = countRes.edgeCount;
+      // SQL2Cypher hands over the queries of its UNION separately (opts.parts): they are counted at the same time
+      var _countQueries = (opts && opts.parts && opts.parts.length > 1) ? opts.parts : [query];
+      var _counts = await Promise.all(_countQueries.map(function(q) {
+        return fetch('/api/graph/count-query', { method: 'POST', headers: _countOpts.headers, body: JSON.stringify({ query: q }) })
+          .then(function(r) { return r.json().catch(function() { return {}; }); });
+      }));
+      if (_counts.every(function(c) { return c && typeof c.edgeCount === 'number'; })) {
+        _edgeCount = _counts.reduce(function(sum, c) { return sum + c.edgeCount; }, 0);   // the parts can overlap: an upper bound
         appendCypherHistory(query, _edgeCount);
       }
     } catch (countErr) {
@@ -9258,7 +9281,10 @@ async function runQuery(mergeIntoExisting) {
   document.getElementById('run-btn').disabled = true;
 
   try {
-    var data = await api('/api/graph/query', { query: query });
+    // opts.parts: the queries of a UNION run at the same time, one request each; the results are put together here
+    var data = (opts && opts.parts && opts.parts.length > 1)
+      ? _mergeQueryResults(await Promise.all(opts.parts.map(function(q) { return api('/api/graph/query', { query: q }); })))
+      : await api('/api/graph/query', { query: query });
     // no count was run, so the history gets the number of relations actually returned
     if (_skipCount && !(data.table && !(data.nodes || []).length && !(data.edges || []).length)) appendCypherHistory(query, (data.edges || []).length);
     var shortQ = query.length > 40 ? query.substring(0, 40) + '…' : query;
@@ -9521,6 +9547,9 @@ async function _nameTabFromExplore(description, tabId, tabIdx) {
 // ─── Cypher history ────────────────────────────────────────────────────────────
 function appendCypherHistory(query, count) {
   // Fire-and-forget — never blocks the UI
+  // A query written by SQL2Cypher refers to the ids it stored on the server for that run ($s2cNodeIDs / $s2cRelationIDs): it
+  // cannot be run again from the history. SQL2Cypher keeps its own history (SQL + Cypher), so it is not recorded here.
+  if (/\$s2c(?:Node|Relation)IDs\b/.test(String(query))) return;
   api('/api/cypher/history', { query: query, count: count }).catch(function() {});
 }
 
@@ -17973,6 +18002,25 @@ function rcPairOnRelTypeChange() {
 }
 
 
+// Effect of the relation edited in the pair dialog: 'negative' / 'positive' when the Effect property says so, else ''.
+function _rcPairEffect() {
+  var props = _rcPair.props || [];
+  for (var i = 0; i < props.length; i++) {
+    if (String(props[i].key).trim().toLowerCase() === 'effect') {
+      var v = String(props[i].value).trim().toLowerCase();
+      return (v === 'negative' || v === 'positive') ? v : '';
+    }
+  }
+  return '';
+}
+// Text of an entry of the direction drop-down: --| for a negative and -+> for a positive Effect, else the plain arrow
+function _rcPairArrow(kind, plain) {
+  var eff = _rcPairEffect();
+  if (eff === 'negative') return kind === 'forward' ? '--|' : (kind === 'reverse' ? '|--' : plain);
+  if (eff === 'positive') return kind === 'forward' ? '-+>' : (kind === 'reverse' ? '<+-' : plain);
+  return plain;
+}
+
 // ── Node pair visual ──────────────────────────────────────────────────────────
 function rcPairRenderVisual() {
   var c = document.getElementById('rcp-visual');
@@ -18008,8 +18056,8 @@ function rcPairRenderVisual() {
       + '<select id="rcp-dir-select" onchange="rcPairDirectionChanged(this.value)"'
         + ' style="background:#0d1117;border:1px solid #3a4060;border-radius:6px;color:#4f8ef7;'
         + 'font-size:22px;padding:2px 4px;cursor:pointer;text-align:center;line-height:1">'
-        + '<option value="forward"' + (dirVal === 'forward' ? ' selected' : '') + '>→</option>'
-        + '<option value="reverse"' + (dirVal === 'reverse' ? ' selected' : '') + '>←</option>'
+        + '<option value="forward"' + (dirVal === 'forward' ? ' selected' : '') + '>' + _rcPairArrow('forward', '→') + '</option>'
+        + '<option value="reverse"' + (dirVal === 'reverse' ? ' selected' : '') + '>' + _rcPairArrow('reverse', '←') + '</option>'
         + '<option value="none"'    + (dirVal === 'none'    ? ' selected' : '') + '>—</option>'
       + '</select>'
     + '</div>';
@@ -18059,6 +18107,7 @@ function rcPairDeleteProperty(pid) {
 }
 
 function rcPairRenderProps() {
+  if (document.getElementById('rcp-visual')) rcPairRenderVisual();   // the arrow shows the Effect
   var c = document.getElementById('rcp-props');
   if (!_rcPair.props.length) {
     c.innerHTML = '<div style="font-size:12px;color:#2a3050;font-style:italic;padding:4px 0">No properties added.</div>';
@@ -18488,7 +18537,34 @@ async function rcPairSaveToDatabase() {
   // underlying Neo4j relation must be found by its current ID first.
   var origRelId = _rcPair.existingEdge ? (_rcPair.existingEdge.data('relId') || _rcPair.currentRelId) : _rcPair.currentRelId;
 
-  setProgressMsg('⏳ Saving relation…');
+  // Editing a relation whose RelationID changes (the ID is calculated from its type, Effect, Mechanism and direction) creates a NEW
+  // relation and leaves the old one in the database: ask whether to delete it. The default answer is No.
+  var oldRelIds = [];
+  if (_rcPair.existingEdge && _rcPair.existingEdge.length && _rcPair.currentRelId && _rcPair.currentRelId !== origRelId) {
+    oldRelIds = _relIds(_rcPair.existingEdge.data('relIds') && _rcPair.existingEdge.data('relIds').length
+                          ? _rcPair.existingEdge.data('relIds') : _rcPair.existingEdge.data('relId'))
+      .filter(function(id) { return id !== _rcPair.currentRelId; });
+  }
+  var deleteOld = false;
+  if (oldRelIds.length) {
+    deleteOld = await _askYesNo('Delete old relation from database?',
+      'The edited relation has a new RelationID (' + _rcPair.currentRelId + '), so it is saved as a new relation.\n' +
+      'Old RelationID: ' + oldRelIds.join(', ') + '.\nYes deletes the old relation from Neo4j and its references from Postgres.');
+  }
+
+  setProgressMsg('⏳ Saving relation' + (deleteOld ? ' and deleting the old one' : '') + '…');
+  // The old relation is deleted at the same time as the new one is written (two requests running together). Nothing the save needs
+  // is read from the old relation any more: the references to copy are sent with the request. The outcome is a promise that never
+  // rejects ({res} or {err}), so it is looked at after the save, whatever the save did.
+  var delPromise = deleteOld
+    ? api('/api/curation/delete-relation', { relationIds: oldRelIds }).then(function(r) { return { res: r }; }, function(e) { return { err: e }; })
+    : null;
+  // If the save fails after the old relation was deleted, say so: the user must press Save to Database again
+  var _delNote = async function() {
+    if (!delPromise) return '';
+    var d = await delPromise;
+    return d.err ? '' : '\n\nThe old relation has already been deleted: press Save to Database again to create the new relation.';
+  };
   try {
     var result = await api('/api/curation/write-relation', {
       sourceNode:    { nodeId: src.nodeId,  nodeLabel: src.nodeType  },
@@ -18504,7 +18580,7 @@ async function rcPairSaveToDatabase() {
       references:    refsToSend
     });
     setProgressMsg(null);
-    if (result.error) { alert('Save failed: ' + result.error); return; }
+    if (result.error) { alert('Save failed: ' + result.error + await _delNote()); return; }
 
     pushUndo();
     // savedProps uses the original RelationID (the one actually in Neo4j),
@@ -18545,11 +18621,17 @@ async function rcPairSaveToDatabase() {
     }
     if (typeof currentStyle !== 'undefined' && currentStyle !== 'default') applyStyle(currentStyle);
     updateStats();
+    var deletedMsg = '';
+    if (delPromise) {
+      var delOut = await delPromise;
+      if (delOut.err) alert('The new relation was saved, but the old relation could not be deleted: ' + (delOut.err.message || delOut.err));
+      else deletedMsg = ' Old relation deleted (' + delOut.res.neo4jDeleted + ' in Neo4j, ' + delOut.res.pgDeleted + ' reference rows in Postgres).';
+    }
     closePairRelationDialog();
-    showAlignHint('Relation saved to database.');
+    showAlignHint('Relation saved to database.' + deletedMsg);
   } catch(err) {
     setProgressMsg(null);
-    alert('Save failed: ' + (err.message || err));
+    alert('Save failed: ' + (err.message || err) + await _delNote());
   }
 }
 
