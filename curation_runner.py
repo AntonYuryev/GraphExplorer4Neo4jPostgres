@@ -41,6 +41,18 @@ def update_refcount(APIconfig: dict, only_greater: bool = True, update_props: bo
     print(f"\033[94mTotal execution time: {execution_time(start)}\033[0m", flush=True)
 
 
+def bibliometric_credibility(APIconfig: dict):
+    """Database -> Update relations, "Bibliometric credibility": scopus_data.relation_score -> relation property in Neo4j"""
+    from ResnetGraph.ElsevierAPI.api.EmbioPSG_API.PSnx2Neo4j import neo4j_nx
+    from ResnetGraph.ElsevierAPI.utils.utils import execution_time
+
+    start = time.time()
+    neo4j = neo4j_nx(APIconfig)
+    print("update_bibliometric_credibility()", flush=True)
+    neo4j.update_bibliometric_credibility()
+    print(f"\033[94mTotal execution time: {execution_time(start)}\033[0m", flush=True)
+
+
 def main() -> int:
     for stream in (sys.stdout, sys.stderr):
         try:
@@ -62,6 +74,9 @@ def main() -> int:
 
     sys.stderr = sys.stdout          # library warnings/tracebacks also reach the run's messages
     try:
+        if job.get('operation') == 'bibliometric':
+            bibliometric_credibility(job['APIconfig'])
+            return 0
         update_refcount(job['APIconfig'], only_greater=bool(job.get('only_greater', True)), update_props=bool(job.get('update_props', False)))
         return 0
     except BaseException:
