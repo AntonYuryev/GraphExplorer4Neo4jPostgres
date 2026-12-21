@@ -10441,6 +10441,11 @@ function renderTooltip(edge, refs) {
   } else {
     metaLine = (numRefs || 0) + ' reference(s)';
   }
+  // Assertion confidence (Database -> Relation confidence): a property of the relation in Neo4j, shown with 2 decimals
+  var _acEdge = graphData.edges.find(function(ge) { return ge.id === edge.id(); });
+  var _ac = _acEdge && _acEdge.properties ? _acEdge.properties['Assertion confidence'] : null;
+  if (Array.isArray(_ac)) _ac = _ac.length ? _ac[0] : null;
+  if (_ac !== '' && _ac != null && isFinite(Number(_ac))) metaLine += ' · Assertion confidence: ' + Number(_ac).toFixed(2);
   if (confidence !== '' && confidence != null) metaLine += ' · Confidence: ' + confidence + '%';
   if (citationScore !== '' && citationScore != null) metaLine += ' · Citation score: ' + citationScore;
   // FilteredNumberOfReferences — only shown while a Source filter is active.
@@ -10927,6 +10932,8 @@ async function loadTableData() {
 
   var msg = document.getElementById('table-loading-msg');
   msg.style.display = 'inline';
+  var _nSd = columnDefs.filter(function(c) { return c.source === 'scopus_data' && c.visible; }).length;
+  msg.textContent = 'Loading references' + (_nSd ? ' with Scopus data (' + _nSd + ' column' + (_nSd === 1 ? '' : 's') + ')' : '') + '…';
 
   // Collect any scopus_data columns that are currently active
   var scopusCols = columnDefs
