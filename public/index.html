@@ -917,9 +917,31 @@
       <div id="rc-status" style="display:none;margin-top:8px;font-size:12px;line-height:17px;height:51px;overflow:hidden;box-sizing:content-box;color:#c0c4d4"></div>
       <pre id="rc-messages" style="display:none;margin:8px 0 0;height:110px;overflow:auto;background:#0d1020;border:1px solid #2d3147;border-radius:6px;padding:8px 10px;font-size:11px;line-height:1.4;white-space:pre-wrap;color:#c8cde4"></pre>
       <div class="modal-actions" style="margin-top:12px">
+        <button class="btn-ghost" id="rc-plot-btn" style="margin-right:auto" onclick="openRcPlotDialog()" title="Show the distribution of Citation enrichment for chosen relation types">📈 Plot distribution</button>
         <button class="btn-ghost" id="rc-stop-btn" style="display:none;color:#e05560;border-color:#e05560" onclick="stopRelationCitation()">■ Stop</button>
         <button class="btn-ghost" onclick="closeRelationCitationDialog()">Close</button>
         <button class="btn-primary" id="rc-run-btn" onclick="runRelationCitation()" disabled>Run</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Relation citation enrichment: distribution plot -->
+  <div id="rc-plot-modal" class="modal-backdrop" style="display:none;z-index:2100">
+    <div class="modal-box" style="width:1100px;max-width:96vw" onclick="event.stopPropagation()">
+      <h3>Relation citation enrichment → Plot distribution</h3>
+      <p style="font-size:11px;color:#7a8099;margin-bottom:8px">Tick any number of relation types. Their <code>CitationEnrichement</code> distributions are drawn on top of each other, each normalised to probability density (area under every curve = 1), in the colour the type has in the graph. The x axis ends at the highest 99th percentile of the ticked types; the few higher values are counted in the legend as out-of-range.</p>
+      <div id="rcp2-error" class="error-msg" style="display:none"></div>
+      <div style="display:flex;gap:8px;align-items:center;margin-bottom:6px;font-size:12px">
+        <button type="button" class="btn-ghost" onclick="_rcpSelectAll(true)">Select all</button>
+        <button type="button" class="btn-ghost" onclick="_rcpSelectAll(false)">Select none</button>
+        <span id="rcp2-count" style="color:#7a8099"></span>
+      </div>
+      <div id="rcp2-types" style="max-height:150px;overflow:auto;border:1px solid #2d3147;border-radius:6px;padding:6px 8px;background:#0d1020;font-size:12px;columns:4"></div>
+      <div id="rcp2-status" style="margin-top:8px;font-size:12px;color:#4cd964;min-height:17px"></div>
+      <div id="rcp2-chart" style="margin-top:4px;background:#0d1020;border:1px solid #2d3147;border-radius:6px;padding:6px"></div>
+      <div class="modal-actions" style="margin-top:12px">
+        <button class="btn-ghost" onclick="document.getElementById('rc-plot-modal').style.display='none'">Close</button>
+        <button class="btn-primary" id="rcp2-run-btn" onclick="runRcPlot()" disabled>Plot</button>
       </div>
     </div>
   </div>
@@ -2756,6 +2778,7 @@
 <script src="/lib/relation-id.js"></script>
 <script src="/lib/graph-format.js"></script>
 <script src="app.js"></script>
+<script src="/lib/rc-plot.js"></script>
 <script src="../agentic_ai_block.js"></script>
 
 <!-- ══════════════ Sankey diagram modal ══════════════ -->
