@@ -11859,6 +11859,7 @@ async function openColumnsDialog() {
     var schema = await api('/api/schema/columns');
     refCols = schema.referenceColumns || [];
     sdCols  = schema.scopusColumns    || [];
+    _scopusTableInfo = { exists: schema.scopusTableExists !== false, schema: schema.schema || '' };
   } catch(e) {}
 
   var isNodeView = tableViewMode === 'node';
@@ -12140,6 +12141,7 @@ function resetColumnsToDefault() {
   }
 }
 
+var _scopusTableInfo = { exists: true, schema: '' };   // set by openColumnsDialog from /api/schema/columns
 function applyColumnsDialog() {
   document.querySelectorAll('[data-col-key]').forEach(function(cb) {
     var key = cb.getAttribute('data-col-key');
@@ -12157,6 +12159,9 @@ function applyColumnsDialog() {
   saveColumnConfig();
   document.getElementById('columns-modal').style.display = 'none';
   columnWidths = null;
+  if (!_scopusTableInfo.exists && columnDefs.some(function(c) { return c.source === 'scopus_data' && c.visible; })) {
+    alert('The Postgres database' + (_scopusTableInfo.schema ? ' (schema ' + _scopusTableInfo.schema + ')' : '') + ' does not have a scopus_data table, so the selected Scopus data columns will be empty.');
+  }
   if (document.getElementById('table-view').style.display !== 'none') {
     _reloadCurrentTableMode();
   }
