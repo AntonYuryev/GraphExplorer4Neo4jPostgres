@@ -15,6 +15,8 @@ from ResnetGraph.ElsevierAPI.api.EmbioPSG_API.PSnx2Neo4j import neo4j_nx
 ANATOMICAL_CONCEPTS_NEO4J = ['CellObject','Organ','Tissue','CellType']
 from ResnetGraph.ElsevierAPI.api.ResnetAPI.PSPathway import PSPathway
 from ResnetGraph.ElsevierAPI.utils.utils import tokenize, unpack,ThreadPoolExecutor 
+from concurrent.futures import TimeoutError as FuturesTimeout
+_CONTEXT_EXPANSION_TIMEOUT_S = 30   # seconds the summary waits for the expanded anatomy/context lookup in Neo4j
 
 RELATION_NAME = 'Relation symbolic name'
 
@@ -191,7 +193,14 @@ class SummarizeRequest(BaseModel):
             elif doi:
                 psref = Reference('DOI', doi)
             else:
-                continue
+                # ClinVar references carry no PMID/DOI, only textref "info:clinvar/<id>": they are kept, identified by it
+                textref_id = str(ref.get("textref") or ref.get("unique_ref") or "").strip()
+                if textref_id.lower().startswith("info:clinvar/") and len(textref_id) > 13:
+                    psref = Reference('CLINVAR', textref_id[13:])
+                elif textref_id:
+                    psref = Reference('TextRef', textref_id)
+                else:
+                    continue
             if title:
                 psref[TITLE] = [title]
             if pubyear:
@@ -350,13 +359,28 @@ class SummarizeRequest(BaseModel):
         anatomy_names = {n.lower() for n in anatomy_names}
         
         new_tokens = other_context_tokens - anatomy_names # all tokens from other context that are not already in the graph's anatomy nodes
+        # Only plain words can name an anatomical concept. Identifiers, HGVS strings and numbers (a variant has dozens of them among its
+        # aliases) are dropped and the list is capped: the fulltext search of the Alias index took minutes for ~100 tokens on a large database.
+        new_tokens = sorted({t for t in new_tokens if isinstance(t, str) and len(t) >= 3 and t.isalpha()}, key=lambda t: (-len(t), t))[:30]
         try:
-          names2anatomy = self.neo4j.find_nodes_by_names(list(new_tokens), objtypes=list(ANATOMICAL_CONCEPTS_NEO4J), with_connectivity=False) if self.neo4j else []
-          new_anatomy = set([n for ns in names2anatomy.values() for n in ns])
-          my_anatomy = set(anatomy_nodes) | set(new_anatomy)
-          if self.neo4j:
-            self.neo4j._load_children_(my_anatomy)
-            self.neo4j._load_children_(other_context)
+          def _expand_anatomy():
+            names2anatomy = self.neo4j.find_nodes_by_names(list(new_tokens), objtypes=list(ANATOMICAL_CONCEPTS_NEO4J), with_connectivity=False) if self.neo4j else []
+            found = set([n for ns in names2anatomy.values() for n in ns])
+            anatomy = set(anatomy_nodes) | found
+            if self.neo4j:
+              self.neo4j._load_children_(anatomy)
+              self.neo4j._load_children_(other_context)
+            return anatomy
+          # time-boxed: the expanded anatomy is a refinement, the summary must not wait for it for minutes
+          _pool = ThreadPoolExecutor(max_workers=1)
+          _fut = _pool.submit(contextvars.copy_context().run, _expand_anatomy)
+          try:
+            my_anatomy = _fut.result(timeout=_CONTEXT_EXPANSION_TIMEOUT_S)
+          except FuturesTimeout:
+            _runtime_("log").warning("[summarize-chat] anatomy expansion took more than %d s: continuing without it", _CONTEXT_EXPANSION_TIMEOUT_S)
+            my_anatomy = set(anatomy_nodes)
+          finally:
+            _pool.shutdown(wait=False)
         except Exception as _neo4j_err:
           print(f'[summarize_agent] Neo4j unavailable during _default_context_ — continuing without expanded anatomy/context: {_neo4j_err}')
           my_anatomy = set(anatomy_nodes)
@@ -709,6 +733,10 @@ Make sure to mention {graph2analyze.name()} and {context_names}."""
 
       rels4prompt = self.select_refs(in_graph=graph2analyze, _4focus_nodes=context_nodes)
       evidence, number_of_supporting_sentences = self.make_sentences4prompt(rels4prompt)
+      if not number_of_supporting_sentences and not use_general_knowledge:
+        # nothing to summarize from: the relation(s) have no supporting sentences (msrc), e.g. ClinVar relations. Answer at once instead of asking the LLM.
+        return (intro_line + "\nThe selected relation(s) have no supporting sentences (none of the references has a sentence text), so there is no text evidence to summarize. "
+                "Their references carry only identifiers. Use 'Summarize 10 recent articles' on the relation to read the literature instead.", "", 0)
 
       prompt = self.prompt_introduction(graph2analyze, use_general_knowledge=use_general_knowledge)
       prompt += self.focus_nodes_section(context_nodes)
@@ -890,15 +918,21 @@ def register_summarize_routes(app, runtime: Dict[str, Any]) -> None:
           # if req.scope == "selected" agent gets default message but it's not considered a follow-up
           is_followup = True
 
+        _t0 = time.time()
         req.init_resnet_graph()
+        log.info("[summarize-chat] graph initialised in %.1f s", time.time() - _t0)
+        _t0 = time.time()
         try:
           req._default_context_()
         except Exception as _ctx_err:
           print(f'[summarize_agent] _default_context_ failed — continuing without Neo4j context: {_ctx_err}')
+        log.info("[summarize-chat] default context found in %.1f s", time.time() - _t0)
         messages: List[Dict] = [{"role": m.role, "content": m.content} for m in req.history]
         messages.append({"role": "user", "content": req.message})
 
+        _t0 = time.time()
         intro_line, system_prompts, num_refs = req._system_prompts_(is_followup = is_followup)
+        log.info("[summarize-chat] prompts built in %.1f s (%d supporting sentences)", time.time() - _t0, num_refs)
 
         # Guard: _system_prompts_ may return an error string instead of a list
         if not isinstance(system_prompts, list) or not system_prompts:
@@ -944,7 +978,7 @@ def register_summarize_routes(app, runtime: Dict[str, Any]) -> None:
                   reply_text += "\n\n" + prompt_reply
             except Exception as section_exc:
               log.error("Section LLM call failed: %s", section_exc, exc_info=True)
-              reply_text += "\n\n(Section could not be generated: " + str(section_exc) + ")"
+              reply_text += "\n\n(Section could not be generated; see the agent log for details.)"
 
         return {
             "reply": reply_text,
