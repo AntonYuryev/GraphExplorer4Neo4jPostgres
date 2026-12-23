@@ -3142,7 +3142,7 @@ async function runSql2Cypher() {
     document.getElementById('s2c-modal').style.display = 'none';
     // The SQL query ends with LIMIT n (n < 1000): the user asked for a small look, and counting all the relations the Cypher
     // query matches first (a scan of every relation, slow) cannot change the outcome: run it directly.
-    var _sqlLimit = /\bLIMIT\s+(\d+)(?:\s+OFFSET\s+\d+)?\s*;?\s*$/i.exec(sql);
+    var _sqlLimit = /\bLIMIT\s+(\d+)(?:\s+OFFSET\s+\d+)?$/i.exec((function (q) { q = q.trim(); while (q.charAt(q.length - 1) === ';') q = q.slice(0, -1).trim(); return q; })(sql));   // trailing ';' and blanks are removed first, so the pattern needs no backtracking-prone \s*;?\s*$
     await runQuery(false, { skipCount: !!_sqlLimit && parseInt(_sqlLimit[1], 10) < 1000, parts: queryParts });
   } catch (err) {
     _s2cStatus(err.message || String(err), 'error');
@@ -4500,7 +4500,7 @@ function _curApplyMode(mode) {
   if (_CUR_DESC_CURATE === null) _CUR_DESC_CURATE = desc.innerHTML;
   document.getElementById('cur-title').textContent = refcount ? 'Database \u2192 Update relations' : 'Database \u2192 Curate';
   desc.innerHTML = refcount
-    ? 'Two steps, run together or on their own. <b>1.</b> Refreshes <code>RelationNumberOfSentences</code> and <code>RelationNumberOfReferences</code> of the Neo4j relations from Postgres (the first row of Database \u2192 Curate) <b>and copies the other relation properties</b> from the Postgres references of each relation (<code>Source, Effect, CellLineName, CellType, ChangeType, Mechanism, ModificationType, NCT_ID, Organ, Organism, QuantitativeType, Tissue</code>): a property the relation lacks is set to the value, a single value becomes a list of the old and the new value, a list gets the new value appended; a value the relation already has is never added twice. Unlike in Curate, <b>every relation whose sentence count differs from Postgres is updated</b> (<code>only_greater = False</code>), not only those whose count has grown. <b>2.</b> Relations that exist only in Neo4j and were merged by Curate may still hold <b>lists</b> in these two properties; each list is replaced by the <b>sum</b> of its values. Step 2 runs after step 1. <b>3.</b> <b>Bibliometric credibility</b>: writes the <code>Bibliometric credibility</code> property to the relations from the Postgres column <code>scopus_data.relation_score</code>, joined through <code>reference.unique_id = scopus_data.reference_id</code> and matched to the relation by <code>reference.id = RelationID</code>. <code>relation_score</code> is the same for all references of one RelationID; a relation merged by Curate, which has several RelationIDs, gets the <b>maximum</b> of them. The value is always one number; an existing value is replaced, relations that are already right are not written and relations without a score are left alone. This step is independent of the other two.'
+    ? 'Three steps, run together or on their own. <b>1.</b> Refreshes <code>RelationNumberOfSentences</code> and <code>RelationNumberOfReferences</code> of the Neo4j relations from Postgres (the first row of Database \u2192 Curate) <b>and copies the other relation properties</b> from the Postgres references of each relation (<code>Source, Effect, CellLineName, CellType, ChangeType, Mechanism, ModificationType, NCT_ID, Organ, Organism, QuantitativeType, Tissue</code>): a property the relation lacks is set to the value, a single value becomes a list of the old and the new value, a list gets the new value appended; a value the relation already has is never added twice. Unlike in Curate, <b>every relation whose sentence count differs from Postgres is updated</b> (<code>only_greater = False</code>), not only those whose count has grown. <b>2.</b> Relations that exist only in Neo4j and were merged by Curate may still hold <b>lists</b> in these two properties; each list is replaced by the <b>sum</b> of its values. Step 2 runs after step 1. <b>3.</b> <b>Bibliometric credibility</b>: writes the <code>Bibliometric credibility</code> property to the relations from the Postgres column <code>scopus_data.relation_score</code>, joined through <code>reference.unique_id = scopus_data.reference_id</code> and matched to the relation by <code>reference.id = RelationID</code>. <code>relation_score</code> is the same for all references of one RelationID; a relation merged by Curate, which has several RelationIDs, gets the <b>maximum</b> of them. The value is always one number; an existing value is replaced, relations that are already right are not written and relations without a score are left alone. This step is independent of the other two.'
     : _CUR_DESC_CURATE;
   document.getElementById('cur-run-btn').textContent = refcount ? 'Update' : 'Run curation';
   ['cur-all-btn', 'cur-none-btn'].forEach(function (id) { document.getElementById(id).style.display = ''; });
@@ -10495,7 +10495,7 @@ function renderTooltip(edge, refs) {
       else _fileRefCount++;
     });
     metaLine = _dbRefCount + ' database reference' + (_dbRefCount === 1 ? '' : 's')
-             + ', ' + _fileRefCount + ' reference' + (_fileRefCount === 1 ? '' : 's') + ' from file';
+             + (_fileRefCount > 0 ? ', ' + _fileRefCount + ' reference' + (_fileRefCount === 1 ? '' : 's') + ' from file' : '');   // no "0 references from file"
   } else {
     metaLine = (numRefs || 0) + ' reference(s)';
   }
@@ -10504,6 +10504,10 @@ function renderTooltip(edge, refs) {
   var _ac = _acEdge && _acEdge.properties ? _acEdge.properties['Assertion confidence'] : null;
   if (Array.isArray(_ac)) _ac = _ac.length ? _ac[0] : null;
   if (_ac !== '' && _ac != null && isFinite(Number(_ac))) metaLine += ' · Assertion confidence: ' + Number(_ac).toFixed(2);
+  // Bibliometric credibility (Database -> Update relations): the maximum relation_score of the relation's RelationIDs, right after Assertion confidence
+  var _bc = _acEdge && _acEdge.properties ? _acEdge.properties['Bibliometric credibility'] : null;
+  if (Array.isArray(_bc)) _bc = _bc.length ? _bc[0] : null;
+  if (_bc !== '' && _bc != null && isFinite(Number(_bc))) metaLine += ' \u00b7 Bibliometric credibility: ' + Number(_bc).toFixed(2);
   if (confidence !== '' && confidence != null) metaLine += ' · Confidence: ' + confidence + '%';
   if (citationScore !== '' && citationScore != null) metaLine += ' · Citation score: ' + citationScore;
   // FilteredNumberOfReferences — only shown while a Source filter is active.
@@ -17780,7 +17784,7 @@ function openPairRelationDialog() {
   var nA = selNodes[0], nB = selNodes[1];
   _rcPair.nodeA      = { cyId: nA.id(), label: nA.data('label') || nA.id(), nodeType: nA.data('nodeType') || '', nodeId: nA.data('NodeID') || '', nodeURN: nA.data('URN') || '' };
   _rcPair.nodeB      = { cyId: nB.id(), label: nB.data('label') || nB.id(), nodeType: nB.data('nodeType') || '', nodeId: nB.data('NodeID') || '', nodeURN: nB.data('URN') || '' };
-  _rcPair.flipped    = false;
+  _rcPair.flipped    = false; _rcPair.editing = null;
   _rcPair.isNonDir   = false;
   _rcPair.nondirectional = false;
   _rcPair.props      = [];
@@ -17840,7 +17844,7 @@ function openPairRelationDialogForEdge(cyEdge, targetRefUniqueId) {
   _rcPair.nodeB       = { cyId: tgtCy.id(), label: tgtCy.data('label') || tgtCy.id(),
                           nodeType: tgtCy.data('nodeType') || '', nodeId: tgtCy.data('NodeID') || '',
                           nodeURN: tgtCy.data('URN') || '' };
-  _rcPair.flipped     = false;
+  _rcPair.flipped     = false; _rcPair.editing = null;
   _rcPair.relType     = relType;
   _rcPair.isNonDir    = RC_NONDIRECTIONAL_TYPES.has(relType);
   _rcPair.nondirectional = cyEdge.data('directed') === false || cyEdge.hasClass('undirected');
@@ -17994,7 +17998,7 @@ function rcPairOnRelTypeChange() {
   var relType = document.getElementById('rcp-reltype').value;
   _rcPair.relType  = relType;
   _rcPair.isNonDir = RC_NONDIRECTIONAL_TYPES.has(relType);
-  if (_rcPair.isNonDir) _rcPair.flipped = false;
+  if (_rcPair.isNonDir) _rcPair.flipped = false; _rcPair.editing = null;
   rcPairRenderVisual();
   rcPairCalcEdgeURN();  // instant
   _rcPair._userEdited = true;
@@ -18029,9 +18033,21 @@ function rcPairRenderVisual() {
 
   var relType = document.getElementById('rcp-reltype').value || _rcPair.relType || '';
 
-  function nodeBox(n, roleLabel) {
+  function nodeBox(n, roleLabel, side) {
+    if (_rcPair.editing === side) {
+      return '<div style="display:flex;flex-direction:column;align-items:center;flex:1;min-width:0;position:relative">'
+        + '<div style="background:#1a2040;border:1px solid #4f8ef7;border-radius:7px;padding:8px 10px;width:100%;box-sizing:border-box">'
+          + '<input type="text" id="rcp-ne-input" placeholder="Type the new entity name" autocomplete="off" value="' + escHtml(_rcPair.editText || '') + '"'
+          + ' oninput="rcPairNodeTyped()" onkeydown="if(event.key===\'Enter\'){rcPairNodeSearch();}else if(event.key===\'Escape\'){rcPairEditNode(null);}"'
+          + ' style="width:100%;box-sizing:border-box;background:#0a0f1e;border:1px solid #3a3f55;border-radius:5px;color:#e0e4f4;padding:5px 7px;font-size:12px">'
+          + '<div id="rcp-ne-status" style="font-size:10px;color:#7a8099;margin-top:3px"></div>'
+          + '<div id="rcp-ne-list" style="max-height:170px;overflow-y:auto;margin-top:4px;text-align:left"></div>'
+        + '</div>'
+        + (roleLabel ? '<div style="font-size:10px;color:#7a8099;margin-top:5px">' + roleLabel + '</div>' : '')
+      + '</div>';
+    }
     return '<div style="display:flex;flex-direction:column;align-items:center;flex:1;min-width:0">'
-      + '<div style="background:#1a2040;border:1px solid #3a4060;border-radius:7px;padding:10px 12px;width:100%;box-sizing:border-box;text-align:center">'
+      + '<div onclick="rcPairEditNode(\'' + side + '\')" title="Click to replace this entity with another one from the database" style="cursor:pointer;background:#1a2040;border:1px solid #3a4060;border-radius:7px;padding:10px 12px;width:100%;box-sizing:border-box;text-align:center">'
         + (n.nodeType ? '<div style="font-size:10px;color:#4f8ef7;margin-bottom:3px">' + escHtml(n.nodeType) + '</div>' : '')
         + '<div style="font-size:13px;color:#e0e4f4;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="' + escHtml(n.label) + '">' + escHtml(n.label) + '</div>'
       + '</div>'
@@ -18069,16 +18085,80 @@ function rcPairRenderVisual() {
   }
 
   c.innerHTML = '<div style="display:flex;align-items:flex-start;gap:8px;width:100%">'
-    + nodeBox(nA, aLabel)
+    + nodeBox(nA, aLabel, 'A')
     + connector
-    + nodeBox(nB, bLabel)
+    + nodeBox(nB, bLabel, 'B')
   + '</div>';
 }
 
+// Click on the Regulator / Target box: type another entity name; the relation is then saved between the new pair with the same properties
+// and supporting references (its RelationID changes with the nodes, so it is written as a new relation, like after a change of type)
+function rcPairEditNode(side) {
+  _rcPair.editing = side || null;
+  _rcPair.editText = '';
+  _rcPair._nodeHits = [];
+  rcPairRenderVisual();
+  var inp = document.getElementById('rcp-ne-input');
+  if (inp) inp.focus();
+}
+function rcPairNodeTyped() {
+  if (_rcPair._neTimer) clearTimeout(_rcPair._neTimer);
+  _rcPair._neTimer = setTimeout(rcPairNodeSearch, 400);
+}
+async function rcPairNodeSearch() {
+  if (_rcPair._neTimer) clearTimeout(_rcPair._neTimer);
+  var inp = document.getElementById('rcp-ne-input'), st = document.getElementById('rcp-ne-status'), list = document.getElementById('rcp-ne-list');
+  if (!inp || !list) return;
+  var q = inp.value.trim();
+  _rcPair.editText = q;
+  if (q.length < 2) { list.innerHTML = ''; st.textContent = ''; return; }
+  st.textContent = 'Searching\u2026';
+  var mine = ++_rcPair._neSeq || (_rcPair._neSeq = 1);
+  try {
+    var r = await api('/api/nodes/search-by-name', { names: [q], exactOnly: false });
+    if (mine !== _rcPair._neSeq) return;                  // a newer search is running
+    var ql = q.toLowerCase();
+    var hits = (r.nodes || []).filter(function(n) { return n.properties && n.properties.NodeID != null; });
+    hits.sort(function(x, y) {
+      var ex = String(x.properties.Name || '').toLowerCase() === ql, ey = String(y.properties.Name || '').toLowerCase() === ql;
+      return ex === ey ? String(x.properties.Name || '').localeCompare(String(y.properties.Name || '')) : (ex ? -1 : 1);
+    });
+    _rcPair._nodeHits = hits.slice(0, 30);
+    st.textContent = hits.length ? (hits.length > 30 ? 'First 30 of ' + hits.length + ' found' : hits.length + ' found') : 'Not found in the database';
+    list.innerHTML = _rcPair._nodeHits.map(function(n, i) {
+      var typ = (n.labels || []).filter(function(l) { return l !== 'Node'; })[0] || '';
+      return '<div onclick="rcPairPickNode(' + i + ')" style="cursor:pointer;padding:4px 6px;border-radius:4px;font-size:12px;color:#c0c4d4;white-space:nowrap;overflow:hidden;text-overflow:ellipsis" '
+        + 'onmouseover="this.style.background=\'#26305a\'" onmouseout="this.style.background=\'transparent\'">'
+        + escHtml(String(n.properties.Name || n.properties.URN || n.id)) + ' <span style="color:#4f8ef7;font-size:10px">' + escHtml(typ) + '</span></div>';
+    }).join('');
+  } catch (e) { if (st) st.textContent = 'Search failed: ' + (e.message || e); }
+}
+function rcPairPickNode(i) {
+  var hit = (_rcPair._nodeHits || [])[i], side = _rcPair.editing;
+  if (!hit || !side) return;
+  var urn = hit.properties && hit.properties.URN ? String(hit.properties.URN) : '';
+  var find = function() {
+    return cy.nodes().not('[?isClone]').filter(function(n) { return urn && String(n.data('URN') || n.data('urn') || '') === urn; });
+  };
+  var cn = find();
+  if (!cn.length) { mergeGraphData({ nodes: [hit], edges: [] }); updateStats(); cn = find(); }   // the new entity is added to the canvas
+  if (!cn.length) { alert('The entity could not be added to the graph.'); return; }
+  var n = cn[0];
+  var other = side === 'A' ? _rcPair.nodeB : _rcPair.nodeA;
+  if (other && other.cyId === n.id()) { alert('Regulator and Target must be different entities.'); return; }
+  var rec = { cyId: n.id(), label: n.data('label') || n.id(), nodeType: n.data('nodeType') || '', nodeId: n.data('NodeID') || '', nodeURN: n.data('URN') || '' };
+  if (side === 'A') _rcPair.nodeA = rec; else _rcPair.nodeB = rec;
+  _rcPair.editing = null;
+  _rcPair._userEdited = true;
+  rcPairRenderVisual();
+  rcPairCalcEdgeURN();
+  rcPairCalcRelId();
+}
+
 function rcPairDirectionChanged(val) {
-  if (val === 'forward')  { _rcPair.flipped = false; _rcPair.nondirectional = false; }
+  if (val === 'forward')  { _rcPair.flipped = false; _rcPair.editing = null; _rcPair.nondirectional = false; }
   else if (val === 'reverse') { _rcPair.flipped = true;  _rcPair.nondirectional = false; }
-  else                    { _rcPair.flipped = false; _rcPair.nondirectional = true;  }
+  else                    { _rcPair.flipped = false; _rcPair.editing = null; _rcPair.nondirectional = true;  }
   rcPairRenderVisual();
   rcPairCalcEdgeURN();   // instant client-side update
   _rcPair._userEdited = true;
@@ -18590,11 +18670,17 @@ async function rcPairSaveToDatabase() {
     // The saved relation replaces the old one on the canvas at once: the type, direction, Effect and RelationID can all have changed,
     // so the old edge is removed and the saved one is drawn from what the database returned
     var _oldEdge = _rcPair.existingEdge;
+    // an edge whose entity was replaced stays on the canvas while its relation still exists in the database (old one not deleted)
+    var _entityChanged = !!(_oldEdge && _oldEdge.length && (String(_oldEdge.data('source')) !== String(_rcPair.flipped ? _rcPair.nodeB.cyId : _rcPair.nodeA.cyId)
+                         || String(_oldEdge.data('target')) !== String(_rcPair.flipped ? _rcPair.nodeA.cyId : _rcPair.nodeB.cyId)));
+    var _keepOld = _entityChanged && !deleteOld;
     if (_oldEdge && _oldEdge.length) {
       var _oldId = _oldEdge.id();
       var _wasSelected = _oldEdge.selected();
-      _oldEdge.remove();
-      graphData.edges = graphData.edges.filter(function(e) { return String(e.id) !== String(_oldId); });
+      if (!_keepOld) {
+        _oldEdge.remove();
+        graphData.edges = graphData.edges.filter(function(e) { return String(e.id) !== String(_oldId); });
+      }
       if (_rcPair.currentRelId && _rcPair.currentRelId !== origRelId) {
         savedProps.RelationID = _rcPair.currentRelId;
         if (refsCache[origRelId] !== undefined) refsCache[_rcPair.currentRelId] = refsCache[origRelId];
@@ -20071,6 +20157,9 @@ async function openMedscanSettings() {
   var errEl = document.getElementById('msc-error'), okEl = document.getElementById('msc-success');
   errEl.style.display = 'none'; okEl.style.display = 'none';
   document.getElementById('msc-license').value = '';
+  document.getElementById('sd-api-key').value = ''; document.getElementById('sd-inst-token').value = '';
+  elsSelectTab('nlp');
+  try { var sd = await api('/api/settings/my-sciencedirect', null, 'GET'); _sdShowStatus(sd); } catch (e) { /* no status */ }
   try {
     var s = await api('/api/settings/my-medscan', null, 'GET');
     document.getElementById('msc-dir').value = s.installDir || '';
@@ -20093,6 +20182,42 @@ async function refreshMedscanCartridges() {
     var r = await api('/api/settings/my-medscan-cartridges?dir=' + encodeURIComponent(document.getElementById('msc-dir').value.trim()), null, 'GET');
     _mscRenderCartridges(r.available || [], kept.length ? kept : ['Standard']);
   } catch (e) { /* keep the list */ }
+}
+var _elsTab = 'nlp';
+function _sdShowStatus(r) {
+  document.getElementById('sd-key-status').textContent = r.keySet ? 'A key is saved. Leave the box empty to keep it, or enter a new key to replace it.' : 'No key saved.';
+  document.getElementById('sd-token-status').textContent = r.tokenSet ? 'An institutional token is saved: subscribed articles can be read in full. Leave the box empty to keep it.' : 'No institutional token saved: only open-access articles can be read in full.';
+}
+function elsSelectTab(t) {
+  _elsTab = t === 'sd' ? 'sd' : 'nlp';
+  document.getElementById('els-tab-nlp').style.display = _elsTab === 'nlp' ? '' : 'none';
+  document.getElementById('els-tab-sd').style.display = _elsTab === 'sd' ? '' : 'none';
+  document.getElementById('els-tab-btn-nlp').style.fontWeight = _elsTab === 'nlp' ? '600' : '400';
+  document.getElementById('els-tab-btn-sd').style.fontWeight = _elsTab === 'sd' ? '600' : '400';
+  document.getElementById('msc-error').style.display = 'none'; document.getElementById('msc-success').style.display = 'none';
+}
+async function saveElsevierSettings() {
+  if (_elsTab === 'nlp') return saveMedscanSettings();
+  var errEl = document.getElementById('msc-error'), okEl = document.getElementById('msc-success');
+  errEl.style.display = 'none'; okEl.style.display = 'none';
+  var btn = document.getElementById('msc-save-btn');
+  btn.disabled = true;
+  try {
+    var r = await api('/api/settings/my-sciencedirect', { apiKey: document.getElementById('sd-api-key').value.trim(), instToken: document.getElementById('sd-inst-token').value.trim() }, 'POST');
+    document.getElementById('sd-api-key').value = ''; document.getElementById('sd-inst-token').value = '';
+    _sdShowStatus(r);
+    okEl.textContent = 'ScienceDirect settings saved.'; okEl.style.display = 'block';
+  } catch (err) { errEl.textContent = err.message; errEl.style.display = 'block'; }
+  finally { btn.disabled = false; }
+}
+async function clearSdKey() {
+  var errEl = document.getElementById('msc-error'), okEl = document.getElementById('msc-success');
+  errEl.style.display = 'none'; okEl.style.display = 'none';
+  try {
+    await api('/api/settings/my-sciencedirect', { clear: true }, 'POST');
+    _sdShowStatus({ keySet: false, tokenSet: false });
+    okEl.textContent = 'The saved key and token were removed.'; okEl.style.display = 'block';
+  } catch (err) { errEl.textContent = err.message; errEl.style.display = 'block'; }
 }
 function closeMedscanSettings() { document.getElementById('medscan-modal').style.display = 'none'; }
 async function saveMedscanSettings() {
