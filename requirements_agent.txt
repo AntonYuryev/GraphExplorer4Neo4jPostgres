@@ -50,5 +50,8 @@ psutil>=5.9.0
 certifi>=2023.0.0
 urllib3>=2.0.0
 
+# Text2graph "Find entities" (ResnetGraph/.../MedscanAPI/medscan.py)
+textblob>=0.17.1
+
 # Import RNEF / rnef_to_json (XML hardened against XXE)
 defusedxml>=0.7.1
