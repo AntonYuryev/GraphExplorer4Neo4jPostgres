@@ -9,6 +9,7 @@ dict, retrieved here through _runtime_().
 """
 from email.mime import message
 import json, re, time
+from cypher_guard import is_write_cypher, WRITE_REFUSED_FOR_MODEL
 from typing import Any, Dict, List, Optional
 from fastapi import HTTPException
 from pydantic import BaseModel
@@ -1735,17 +1736,17 @@ def resnet_graph_to_json(graph: ResnetGraph) -> Dict[str, Any]:
 
 class MedscanMarkupRequest(BaseModel):
     text: str
-    license: Optional[str] = None       # added by the Node proxy from the user's Settings -> Medscan
+    license: Optional[str] = None       # added by the Node proxy from the user's Settings -> Elsevier
     install_dir: Optional[str] = None
-    cartridges: Optional[List[str]] = None   # ticked in Settings -> Medscan (added by the Node proxy)
+    cartridges: Optional[List[str]] = None   # ticked in Settings -> Elsevier (added by the Node proxy)
 
 
 class BuildGraphRequest(BaseModel):
     message: str                         # the pathway text, or its Medscan markup (ID{ids=text}, one sentence per line)
     db_credentials: Optional[Dict[str, Any]] = None
-    license: Optional[str] = None        # added by the Node proxy from the user's Settings -> Medscan
+    license: Optional[str] = None        # added by the Node proxy from the user's Settings -> Elsevier
     install_dir: Optional[str] = None
-    cartridges: Optional[List[str]] = None   # ticked in Settings -> Medscan (added by the Node proxy)
+    cartridges: Optional[List[str]] = None   # ticked in Settings -> Elsevier (added by the Node proxy)
 
 
 _NEO4J_CACHE: Dict[str, Any] = {}
@@ -1966,7 +1967,12 @@ def register_text2cypher_routes(app, runtime: Dict[str, Any]) -> None:
                         continue
                     break
 
-            if action_type == "cypher":
+            if action_type == "cypher" and is_write_cypher(query):
+                # An AI agent never runs a statement that changes the database: the user reviews it and runs it themselves
+                generated_cypher = query
+                _runtime_('log').warning("Agent write Cypher BLOCKED (not executed): %s", query[:120])
+                tool_msg = WRITE_REFUSED_FOR_MODEL + "\nThe statement was:\n```cypher\n" + query + "\n```"
+            elif action_type == "cypher":
                 generated_cypher = query
                 _runtime_('log').info("Agent executing Cypher: %s", query[:120])
                 try:
@@ -2128,7 +2134,12 @@ def register_text2cypher_routes(app, runtime: Dict[str, Any]) -> None:
                     )
 
             elif action_type == "render":
-                # Terminal visualization instruction — pass through to frontend, stop loop
+                # Terminal visualization instruction — pass through to frontend, stop loop.
+                # The browser runs the "cypher" of a render action, so a statement that changes data is not passed on.
+                if is_write_cypher(str(action.get("cypher") or "")):
+                    _runtime_('log').warning("Agent render with write Cypher BLOCKED: %.80s", action.get("cypher", ""))
+                    messages.append({"role": "user", "content": WRITE_REFUSED_FOR_MODEL})
+                    continue
                 render_action = action
                 _runtime_('log').info("Agent render: tool=%s cypher=%.80s",
                          action.get("tool"), action.get("cypher", ""))
