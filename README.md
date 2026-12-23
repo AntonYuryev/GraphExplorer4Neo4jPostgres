@@ -1,5 +1,7 @@
 # Graph Explorer
 
+**Version 4.0.0** · see [Release 4.0.0](#release-400--whats-new) for what changed.
+
 A web application for exploring, visualizing, and curating biological knowledge graphs stored in **Neo4j**, with **PostgreSQL** literature-reference lookup, RNEF pathway import, a multi-tab graph workspace, Excel/CSV export — and an integrated **AI chat agent** that can translate natural-language questions into Cypher/SQL, visualize the results, and (only with your confirmation) write curated relations back to the graph.
 
 > **Documentation**
@@ -17,7 +19,8 @@ graph-explorer/
   agent_service.py                AI agent backend (Python/FastAPI) — LLM chat loop, Cypher/SQL execution
   ncbi_articles.py                NCBI PubMed/PMC backup for Europe PMC: article lookup, search and full text (imported by agent_service.py)
   summarize_agent.py              Literature summarization agent (default outline, Methods/Procedures prompts)
-  text2cypher_agent.py            Natural-language → Cypher agent
+  text2cypher_agent.py            Natural-language → Cypher agent; Text2graph (describe a pathway in text, get it as a graph)
+  medscan_markup.py               Text2graph "Find entities": marks up text with a local Elsevier NLP (Medscan) installation
   agent_skills/                   Small editable skill files (*.md) pulled into the agent prompts only when relevant
   requirements_agent.txt          Python dependencies (agent service and the ResnetGraph runners)
   cypher_examples.json            Curated few-shot Cypher examples the agent learns this graph's conventions from
@@ -27,7 +30,8 @@ graph-explorer/
                                    and Pathway Alias resolution (invoked by server.js, separate from rnef_to_json.py)
   rnef_import_runner.py           Database -> Import RNEF: loads .rnef/.xml files into Neo4j + Postgres (started by server.js)
   curation_runner.py              Database -> Curate / Update relations: refreshes relation reference/sentence
-                                   counts in Neo4j from Postgres (started by server.js)
+                                   counts in Neo4j from Postgres, copies relation properties, writes Bibliometric credibility
+                                   from scopus_data.relation_score (started by server.js)
   node_citation_runner.py         Database -> Node citation count: counts the references of each node's relations, per relation
                                    type, and stores them with the node in Postgres (started by server.js)
   relation_citation_runner.py     Database -> Relation citation enrichment: writes CitationEnrichement to every relation in Neo4j from the
@@ -51,10 +55,14 @@ graph-explorer/
     app.js                        All frontend logic
     app.css                       Styles
     lib/relation-id.js            RelationID hash shared by browser and server
+    lib/graph-format.js           The one graph JSON format (reader/writer shared by browser and server)
+    lib/rc-plot.js                Database -> Relation Citation enrichment -> Plot distribution (overlaid density curves, zoom slider)
+    agentic_ai_block.js           AI chat panel (loaded after app.js; its functions win over same-named ones in app.js)
     vendor/                       Bundled third-party JS libraries (Cytoscape.js + its dagre/klay layout
                                    extensions, D3 + d3-sankey, ExcelJS, JSZip) — loaded locally, not from a CDN
   docs/                           Graph_Explorer_User_Manual.docx (end users), Graph_Explorer_FRD.docx (functional requirements)
-  logs/                           Run logs written at runtime (gitignored): logs/import_logs, logs/curation_logs, logs/node_citation_logs
+  logs/                           Run logs written at runtime (gitignored): logs/import_logs, logs/curation_logs, logs/node_citation_logs,
+                                   logs/relation_citation_logs, logs/relation_confidence_logs
   github-upload.js, github-download.js   Publish to / restore from the GitHub repositories (see "Releasing to GitHub")
   .github/workflows/codeql.yml    CodeQL code scanning (JavaScript/TypeScript and Python)
 ```
@@ -147,8 +155,10 @@ On the very first start (no `users.json` yet) the server creates the user `admin
 | **RNEF pathway import** | Single- or multi-pathway `.rnef`/`.xml` files, saved node positions honored, custom node shapes/colors/gradients from Pathway Studio's own `style_ref` reproduced faithfully (not just the default shape palette) for the handful of node types that use them |
 | **Pathway Collection** | Point the app at a curated pathway directory (⚙ Settings → Pathway Collection) and it builds a searchable index: **Browse** (folder tree with recursive pathway counts, including **Pathway Alias** entries — lightweight references to a pathway that lives in a different folder, shown with a 🔗 icon, opening the real pathway on click), **Text/Entity/Combined Search**, **Alphabetical Index**, **Anatomy Index**, and collection-wide **Statistics** |
 | **Import/Export** | JSON subgraph save/load, **Save / Save As** for a pathway back into your collection (as a full copy, or as a Pathway Alias pointing at the currently open pathway), Excel/CSV export (with automatic file-splitting for very large result sets), Sankey SVG export |
-| **Curation** | Create/Edit Relation dialogs (general multi-node, and a streamlined 2-node pair dialog) — reference management with jump-to-reference-number, Find-by-identifier (DOI/PMID/etc.) with Find-Next cycling through repeat matches, live RelationID preview — restricted to the `user` role, not `admin` |
-| **Cypher / SQL editors** | Run Cypher and read-only SQL (`SELECT`/`WITH`/`EXPLAIN`); table results offer **Copy query+result**, **Copy result** and **Save as TSV**; "no data"/error messages stay on screen until closed |
+| **Curation** | Create/Edit Relation dialogs (general multi-node, and a streamlined 2-node pair dialog) — reference management with jump-to-reference-number, Find-by-identifier (DOI/PMID/Source/etc.) with Find-Next cycling through repeat matches, live RelationID preview, full-text tooltips for long property values, `--|` / `-+>` arrows for negative/positive Effect, a **Delete old relation from database?** prompt when the RelationID changes (the delete and the save run in parallel), `createdAt`/`createdBy` set on new relations — restricted to the `user` role, not `admin` |
+| **Cypher / SQL editors** | Run Cypher and read-only SQL (`SELECT`/`WITH`/`EXPLAIN`); table results offer **Copy query+result**, **Copy result** and **Save as TSV**; "no data"/error messages stay on screen until closed. An **Ask LLM** button in the SQL editor, SQL2Cypher and Cypher2SQL sends your SQL to the AI chat (told that the database is PostgreSQL) so you can ask about it |
+| **SQL2Cypher / Cypher2SQL** | **Database → SQL2Cypher** runs a Postgres query on `reference` or node tables and shows the matching relations/nodes from Neo4j (no relation count before the search when the SQL ends with `LIMIT n`, n < 1000; the UNION parts of the generated Cypher run in parallel; own history, so the generated Cypher is not added to the Cypher history). **Database → Cypher2SQL** runs a Neo4j query that returns RelationID/NodeID values and then a Postgres query on those ids (progress, CSV download, own history) |
+| **Text2graph** | AI → Text2graph: describe a pathway in text (optionally marking up entities with a local Medscan installation) and get it as a graph |
 | **Admin tools** | User management, shared DB endpoint configuration, and the **Database** maintenance tools described below |
 
 ### Database maintenance (admin only)
@@ -159,10 +169,14 @@ These items of the **Database** menu write to the shared Neo4j and Postgres data
 |---|---|
 | **Import RNEF** | Loads one `.rnef`/`.xml` file or a whole folder (a path on the **server**, with a Browse button; files are never uploaded through the browser) into Neo4j and Postgres: new nodes/relations are created, relations already present are not duplicated, and new references are added to Postgres. Choose the reference **Source**; the Import button is locked while a run is active; **Stop** ends the run. Coloured live output in the dialog; log in `logs/import_logs/`. |
 | **Curate** | Runs the numbered steps of `ResnetGraph/scripts/Neo4j/GraphCurator.cypher` (merging duplicate/similar relations and cleaning properties) one at a time. Tick the steps to run; the dialog shows the current step, per-step elapsed time, the number of relations changed/failed, a live progress and rough time-left estimate for the long `apoc.periodic.iterate` steps, and the number of relationships in the database before and after the run. **Stop** interrupts the running statement (it is rolled back). The first row refreshes `RelationNumberOfReferences`/`RelationNumberOfSentences` from Postgres (only where the Postgres count is larger). Log in `logs/curation_logs/`. |
-| **Update relations** | Two steps, run together or independently: **1.** refresh `RelationNumberOfSentences`/`RelationNumberOfReferences` of every Neo4j relation whose count differs from Postgres **and copy the other relation properties** (`Source`, `Effect`, `CellLineName`, `CellType`, `ChangeType`, `Mechanism`, `ModificationType`, `NCT_ID`, `Organ`, `Organism`, `QuantitativeType`, `Tissue`; mapping `POSTGRES2NEO4J_RELPROPS` in `PSnx2Neo4j.py`) from the Postgres references matched by `RelationID`: a missing property is set to the value, a single value becomes a list `[old, new]`, a list gets the new value appended, and values already present are not added again; **2.** replace list-valued counts (left on relations that exist only in Neo4j and were merged by Curate) by the **sum** of the list. Step 2 always runs after step 1. The log reports how many relations were converted. |
+| **Update relations** | Three steps, run together or independently: **1.** refresh `RelationNumberOfSentences`/`RelationNumberOfReferences` of every Neo4j relation whose count differs from Postgres **and copy the other relation properties** (`Source`, `Effect`, `CellLineName`, `CellType`, `ChangeType`, `Mechanism`, `ModificationType`, `NCT_ID`, `Organ`, `Organism`, `QuantitativeType`, `Tissue`; mapping `POSTGRES2NEO4J_RELPROPS` in `PSnx2Neo4j.py`) from the Postgres references matched by `RelationID`: a missing property is set to the value, a single value becomes a list `[old, new]`, a list gets the new value appended, and values already present are not added again; **2.** replace list-valued counts (left on relations that exist only in Neo4j and were merged by Curate) by the **sum** of the list; **3.** **Bibliometric credibility**: write the Neo4j relation property `Bibliometric credibility` from the Postgres column `scopus_data.relation_score` (`reference.unique_id = scopus_data.reference_id`, `reference.id` = `RelationID`); a relation merged by Curate (several RelationIDs) gets the **maximum** score; the value is replaced, up-to-date relations are not written. Step 2 runs after step 1; step 3 is independent. Step 3 needs an index on `scopus_data(reference_id)` to be fast. |
+| **Node citation count** | For each ticked relation type counts the distinct references of the relations of every node and stores the number with the node in Postgres as `Citation density (<relation type>)`. Nodes that already have it are skipped unless **Refresh all nodes** is ticked. Configurable number of Postgres workers; Stop; log in `logs/node_citation_logs/`. |
+| **Relation Citation enrichment** | For every relation of each ticked type calculates `2 · RelationNumberOfReferences / (Node1CitationDensity + Node2CitationDensity)` (Medscan references only) and writes it to Neo4j as `CitationEnrichement` (run Node citation count first). **Refresh all relations** rescoring; log in `logs/relation_citation_logs/`. **📈 Plot distribution** opens a dialog that lists all relation types alphabetically; tick any number of them to overlay their distributions, each normalised to probability density, drawn in the colour (and solid/dashed line style) the type has in the graph. A legend shows the relation counts and the out-of-range share, hovering shows the type, a click highlights a curve in yellow, and a two-handle slider zooms into a region of the x axis (the window is re-read from Neo4j with the same number of bins). |
+| **Relation confidence** | For each ticked relation type gives every relation the empirical p-value (× 100) of its `CitationEnrichement` among the relations of the type and stores it in Neo4j as `Assertion confidence` (shown in the relation tooltip next to the reference count); log in `logs/relation_confidence_logs/`. |
+| **Reload schema** | Reads the labels, relation types, property keys and the list of reference Sources from the databases again (they are cached). |
 | **Statistics** | Neo4j totals, counts per node label and relation type, property keys, Postgres snippet/article/journal counts, and a background-loaded **BySource** tab with a relation-type × Source count table. All values are cached (per user and database, also across server restarts, in `statistics_cache.json`) and recalculated only when you press **Refresh Neo4j** or **Refresh Postgres** (separate buttons — the Postgres counts are slow and change rarely); the dialog shows when each database's values were calculated. **Copy** puts the active tab on the clipboard (tables tab-separated). |
 
-> Curate steps merge and delete relations and cannot be undone — back up the database first and try new steps on a copy.
+> Curate steps merge and delete relations and cannot be undone — back up the database first and try new steps on a copy. Update relations, Relation Citation enrichment and Relation confidence overwrite relation properties in Neo4j; Node citation count overwrites node attributes in Postgres.
 
 ### AI Agent
 
@@ -178,6 +192,18 @@ Click **🤖 AI Agent** to open the chat panel. The agent can:
 - Save and reload named chat/workflow sessions via **Library** (chat panel → 📁), and run configurable multi-step pipelines via **Pipeline Configuration** (chat panel → ⚙).
 
 Supported LLM providers: Anthropic Claude (native SDK), Google Gemini (OpenAI-compatible endpoint), and any other OpenAI-compatible API. The provider **URL** is set up by an admin (⚙ Settings ▾ → Agentic AI / LLM) the same way the Neo4j and Postgres connection URLs are set up under URL Connections for Database Endpoints — admin-managed once, shared by everyone — and each user then picks a provider from that admin-approved list and supplies their own API key/model/temperature under My Connection. A user cannot point the agent at an arbitrary, unlisted URL.
+
+---
+
+## Release 4.0.0 — what's new
+
+- **Database menu:** Update relations got a third step, **Bibliometric credibility** (`scopus_data.relation_score` → relation property; maximum over the RelationIDs of a merged relation). New tools **Node citation count**, **Relation Citation enrichment** (with **Plot distribution**: overlaid, area-normalised density curves in the graph's relation-type colours and line styles, tooltip, yellow highlight, zoom slider, out-of-range counts) and **Relation confidence**; new **SQL2Cypher** and **Cypher2SQL** with their own histories; **Ask LLM** in the SQL editors; **Reload schema** also reloads the Source list.
+- **Relation dialogs:** delete-old-relation prompt with parallel delete and save, Effect arrows, full-text tooltips, Source in the reference search.
+- **Text2graph** and a fix for tabs left showing "Naming…".
+- **Security and release:** dependency audit clean (`npm audit`), path and executable-name checks added to the ranking-sheet and Medscan code, XML parsed with `defusedxml`, MD5 uses flagged as non-security, the one-time admin password is printed to the console only (not through a logger); the upload list now includes every file the app imports (`public/lib/rc-plot.js`, `medscan_markup.py`, `MedscanAPI/medscan.py`, the GitHub scripts).
+- Python dependency added: `textblob` (Medscan wrapper).
+- **Settings → Elsevier** (renamed from Medscan) has two tabs: **NLP** (licence key, installation directory and cartridges of the local Elsevier NLP) and **ScienceDirect** (your Elsevier API key from dev.elsevier.com, stored per user on the server and never returned to the browser; an optional **institutional token**, sent as X-ELS-Insttoken, lets the full text of subscribed ScienceDirect articles be downloaded too). **Summarize 10 recent articles** now searches Europe PMC (with the NCBI fallback) and ScienceDirect (Search V2, `PUT /content/search/sciencedirect`, abstracts from Article Retrieval) in parallel, merges them by DOI and shows the newest first.
+- Article searches build their terms from the entity names: up to 10 names are used as they are; an entity with more aliases (a disease has dozens) gets a shorter list in which one-word names (gene symbols, ids) stay and long phrases are cut to the cores that most aliases share, without generic words such as syndrome or disease and with plurals and spellings merged ("hereditary tumor", "familial tumor", "hereditary cancer"). The query that was used is printed under the heading of the summary.
 
 ---
 
@@ -238,6 +264,7 @@ node github-upload.js [--dry-run]     # three repositories in one run; unchanged
 node github-download.js [--dry-run]   # restore the project from GitHub (SOURCE=elsevier for the other repo)
 ```
 
+- Before a release run `npm run check:syntax` and `npm audit --omit=dev`, then `npm run release:dry-run` (lists what would be uploaded or updated; nothing is sent). A new source file is only published if it is in the `FILES` list of `github-upload.js`: after adding a file that another file imports, check the dry run shows it.
 - `github-upload.js` publishes the file list at the top of the script to `AntonYuryev/GraphExplorer4Neo4jPostgres` and `elsevier-health/psg-graphexplorer-neo4j-postgres`, and syncs `ResnetGraph/ElsevierAPI` plus `GraphCurator.cypher` to `AntonYuryev/ElsevierAPI_Project`. Add a new source file to that list when you add one.
 - `github-download.js` downloads every file in the repository tree and never overwrites `settings*.json`, `users*.json` or `GithubToken.txt`.
 - The token needs the `repo` scope (plus `workflow` to publish `.github/workflows/codeql.yml`). Keep `GithubToken.txt` out of Git (it is in `.gitignore`).
@@ -270,7 +297,7 @@ node github-download.js [--dry-run]   # restore the project from GitHub (SOURCE=
 - The agent service (`agent_service.py`) binds to `127.0.0.1` only and is reachable exclusively through `server.js`'s own reverse proxy, which stamps a trusted username header the browser cannot forge.
 - `/api/sql-query` (admin only) accepts `SELECT`/`WITH`/`EXPLAIN` and `CREATE INDEX`; the agent's `postgres` action is `SELECT`/`WITH`-only. No INSERT/UPDATE/DELETE or other DDL.
 - The agent's LLM provider URL is resolved against the admin-managed allowlist (the `providers` list set up under Agentic AI / LLM, conceptually the same admin-only tier as the URL Connections for Database Endpoints setting) — a request naming a URL not on that list is rejected, so a user cannot redirect the agent's outbound API calls to an arbitrary host.
-- The agent's free-form `cypher` action currently has **no code-level restriction** against write clauses (`CREATE`/`MERGE`/`SET`/`DELETE`) — it relies on a system-prompt instruction asking the model to confirm with you first. Structured writes (`write_relation`, `batch_update`) always require an explicit UI confirmation regardless. If you want a hard code-level read-only enforcement on the free-form `cypher` action as well, that's a straightforward follow-up change.
+- **The AI agent never writes to the database on its own.** Its free-form `cypher` action, its `render` action and the workflow `text2cypher` step are checked in code (`cypher_guard.py`) before anything runs: a statement with a write clause (`CREATE`, `MERGE`, `SET`, `DELETE`, `REMOVE`, `DROP`, `FOREACH`, `LOAD CSV`, `IN TRANSACTIONS`) or a write/administration procedure (`apoc.create`, `apoc.cypher.doIt`, `dbms.*`, ...) is refused, logged as `Agent write Cypher BLOCKED`, and shown to you instead, so you can load it into the Cypher editor, review it and run it yourself (the Run button is the approval). The check is conservative: a statement it cannot show to be read-only is refused. Structured writes (`write_relation`, `batch_update`) always require an explicit UI confirmation. The agent's PostgreSQL connection is a read-only session, so the database refuses a write even inside a `WITH` query.
 - JWT tokens expire after 12 hours; passwords are bcrypt-hashed; login is rate-limited.
 - HTTP security headers (CSP, HSTS, X-Frame-Options, etc.) are set by `helmet`.
 - Internal error messages are never forwarded to the client in production mode.
@@ -279,4 +306,6 @@ node github-download.js [--dry-run]   # restore the project from GitHub (SOURCE=
 - JWTs are signed and verified with HS256 only; the signing secret comes from `JWT_SECRET` or is generated once and stored in `settings.json`.
 - Postgres connections use TLS. The settings.json that the app generates (and `settings.example.json`) set `"allowSelfSigned": true` under `postgres`, which accepts a self-signed or private-CA certificate; set it to `false` (or remove it) and set a trusted certificate to verify the server strictly. `PG_SSL_ALLOW_SELF_SIGNED=1` has the same effect as the setting.
 - GitHub tokens are never stored in source files; `github-upload.js`/`github-download.js` read `GITHUB_TOKEN` or the gitignored `GithubToken.txt`.
-- `npm audit` reports no known vulnerabilities in the production dependencies, and CodeQL runs on every push.
+- `npm audit` reports no known vulnerabilities in the production dependencies, and CodeQL (`security-extended`) runs on every push, pull request and weekly.
+- File and executable names that come from a request or from a configuration file (ranking sheet names, the programs named by a Medscan `locscan.ini`) are checked to be plain names inside their own folder before they are used; PubMed XML is parsed with `defusedxml`.
+- Relation-type names that are placed into Cypher (Node citation count, Relation Citation enrichment and its distribution plot, Relation confidence) must be in the database schema and are never taken from the request as-is.
