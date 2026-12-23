@@ -4,8 +4,6 @@ node_modules/
 *.cmd
 INDEX~1.zip
 public/INDEX~1.zip
-github-upload.js
-github-download.js
 install-autostart.ps1
 autostart.log
 settings.json
@@ -14,7 +12,16 @@ settings-*.json
 users.json
 users-*.json
 GithubToken.txt
+GithubToken*.txt
 backup/
+
+# Editor/assistant backups and scratch copies (created before risky edits)
+*.bak
+*.bak_*
+*.bak[0-9]*
+*.orig
+.claude/
+~$*
 
 # Runtime/user-specific agent state — saved workflow snapshots under
 # agent_library/ can embed a live LLM API key in their llm_config (this has
