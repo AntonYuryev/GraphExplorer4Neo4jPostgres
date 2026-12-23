@@ -555,6 +555,106 @@ function _agentMakeCypherBox(code, hint) {
   return box;
 }
 
+// Terms of a relation's entities that are linked to the graph nodes in an LLM literature reply (same idea as the entity links of the Summarize tab):
+// the node name, its aliases (generic one-word aliases left out) and, for a variant whose alias is an HGVS name, the pieces of that name:
+// NM_002109.6(HARS1):c.989A>G (p.Tyr330Cys) -> NM_002109, c.989A>G, 989A>G, p.Tyr330Cys, Tyr330Cys, p.Y330C, Y330C
+var _AA3TO1 = { Ala: 'A', Arg: 'R', Asn: 'N', Asp: 'D', Cys: 'C', Gln: 'Q', Glu: 'E', Gly: 'G', His: 'H', Ile: 'I', Leu: 'L', Lys: 'K', Met: 'M', Phe: 'F', Pro: 'P', Ser: 'S', Thr: 'T', Trp: 'W', Tyr: 'Y', Val: 'V' };
+function _hgvsPieces(name) {
+  var m = /^(N[MPCGR]_\d+)(?:\.\d+)?\(([A-Za-z0-9-]{2,15})\):(c\.[^\s(]+)(?:\s*\((p\.[^)\s]+)\))?/.exec(String(name || '').trim());
+  if (!m) return null;
+  var out = [m[1], m[3], m[3].slice(2)];
+  if (m[4]) {
+    var p3 = m[4], p1 = p3.replace(/([A-Z][a-z]{2})/g, function (x) { return _AA3TO1[x] || x; });
+    out.push(p3, p3.slice(2));
+    if (p1 !== p3) out.push(p1, p1.slice(2));
+  }
+  return out;
+}
+function _agentLinkTermsOf(names, nodeId) {
+  var out = [], seen = {};
+  function add(t) {
+    t = String(t || '').trim();
+    if (t.length < 3 || seen[t.toLowerCase()]) return;
+    seen[t.toLowerCase()] = 1; out.push({ term: t, id: nodeId });
+  }
+  (names || []).forEach(function (n, i) {
+    var h = _hgvsPieces(n);
+    if (h) { h.forEach(add); return; }
+    if (i === 0 || /[A-Z0-9\s-]/.test(String(n).slice(1)) || /\d/.test(n)) add(n);      // a lower-case one-word alias (disease, cancer) is too generic to link
+  });
+  return out;
+}
+var _agentLinkTerms = [];      // set while a literature reply is rendered
+
+// Plain LLM text with its article identifiers made clickable: PMID -> PubMed, PMC id -> PubMed Central, DOI -> doi.org, and **bold**.
+// Every link is REBUILT from the validated identifier (never from the text itself), so the text cannot inject a URL.
+function _agentAppendLinked(container, text) {
+  var ID_SRC = /PMID\s*[:#]?\s*(\d{5,9})|\b(PMC\d{4,9})\b|(?:\bDOI\s*[:#]?\s*)?\b(10\.\d{4,9}\/[^\s,;"'<>()\[\]]+)/.source;
+  var ents = (_agentLinkTerms || []).slice().sort(function (a, b) { return b.term.length - a.term.length; });
+  var termToId = {};
+  ents.forEach(function (x) { if (!(x.term.toLowerCase() in termToId)) termToId[x.term.toLowerCase()] = x.id; });
+  var ID_RE = new RegExp(ID_SRC + (ents.length ? '|(?<![A-Za-z0-9])(' + ents.map(function (x) { return x.term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }).join('|') + ')(?![A-Za-z0-9])' : ''), 'gi');
+  function nodeLink(label, id) {
+    var el = document.createElement('span');
+    el.textContent = label; el.title = 'Click to select "' + label + '" on the graph';
+    el.style.cssText = 'color:#a8e6a8;border-bottom:1px dotted #6ab88a;cursor:pointer;font-weight:500';
+    el.onclick = function (ev) {
+      ev.stopPropagation();
+      if (!cy || typeof cy.nodes !== 'function') return;
+      var targets = cy.$id(String(id));
+      if (targets && targets.length) {
+        var urn = targets.first().data('URN');
+        if (urn) targets = cy.nodes().filter(function (n) { return String(n.data('URN') || '') === String(urn); });
+        cy.elements().unselect(); targets.select();
+        if (typeof updateSelectionInfo === 'function') updateSelectionInfo();
+      }
+    };
+    return el;
+  }
+  function link(label, href) {
+    var el = document.createElement('a');
+    el.textContent = label; el.href = href; el.target = '_blank'; el.rel = 'noopener noreferrer';
+    el.style.cssText = 'color:#7ab0ff;text-decoration:underline';
+    return el;
+  }
+  function plain(parent, s) {
+    var last = 0, m;
+    ID_RE.lastIndex = 0;
+    while ((m = ID_RE.exec(s)) !== null) {
+      var whole = m[0], href = null;
+      if (m[4]) {
+        var nid = termToId[m[4].toLowerCase()];
+        if (nid === undefined) continue;
+        if (m.index > last) parent.appendChild(document.createTextNode(s.slice(last, m.index)));
+        parent.appendChild(nodeLink(whole, nid));
+        last = m.index + whole.length; ID_RE.lastIndex = last;
+        continue;
+      }
+      if (m[1]) href = 'https://pubmed.ncbi.nlm.nih.gov/' + m[1] + '/';
+      else if (m[2]) href = 'https://pmc.ncbi.nlm.nih.gov/articles/' + m[2].toUpperCase() + '/';
+      else if (m[3]) {
+        var doi = m[3].replace(/[.:]+$/, '');
+        whole = whole.slice(0, whole.length - (m[3].length - doi.length));
+        var u = _safeDoiUrl(null, doi);
+        href = u && u !== 'https://doi.org/' ? u : null;
+      }
+      if (!href) continue;
+      if (m.index > last) parent.appendChild(document.createTextNode(s.slice(last, m.index)));
+      parent.appendChild(link(whole, href));
+      last = m.index + whole.length;
+      ID_RE.lastIndex = last;
+    }
+    if (last < s.length) parent.appendChild(document.createTextNode(s.slice(last)));
+  }
+  var s = String(text == null ? '' : text), last = 0, b, BOLD = /\*\*([^*\n]+)\*\*/g;
+  while ((b = BOLD.exec(s)) !== null) {
+    if (b.index > last) plain(container, s.slice(last, b.index));
+    var st = document.createElement('strong'); plain(st, b[1]); container.appendChild(st);
+    last = b.index + b[0].length;
+  }
+  if (last < s.length) plain(container, s.slice(last));
+}
+
 function _agentAppendMessage(role, content, cypher, results) {
   var container = document.getElementById('agent-chat-messages');
   if (!container) return;
@@ -575,7 +675,7 @@ function _agentAppendMessage(role, content, cypher, results) {
       while ((_fm = _fenceRe.exec(_text)) !== null) {
         _hasFence = true;
         var _before = _text.slice(_last, _fm.index).replace(/\n+$/, '');
-        if (_before) bubble.appendChild(document.createTextNode(_before));
+        if (_before) _agentAppendLinked(bubble, _before);
         if (_fm[1].trim()) {
           var _cb = formatCypher(_fm[1].trim());
           if (_agentLooksCypher(_cb)) bubble.appendChild(_agentMakeCypherBox(_cb, 'Click to load into the Cypher editor'));
@@ -589,9 +689,9 @@ function _agentAppendMessage(role, content, cypher, results) {
       }
       if (_hasFence) {
         var _rest = _text.slice(_last).replace(/^\n+/, '');
-        if (_rest) bubble.appendChild(document.createTextNode(_rest));
+        if (_rest) _agentAppendLinked(bubble, _rest);
       } else {
-        bubble.textContent = content;
+        _agentAppendLinked(bubble, content);
       }
     }
   }
@@ -1195,11 +1295,33 @@ function agentSummarizeSelected() {
 
 // ── Right-click on a relation: "Summarize evidence" / "Summarize 10 recent articles" ─────────────────────────────
 // "Summarize evidence": only this relation is selected and the Summarize agent gets the same prompt as the "Summarize All" button
-function summarizeEvidenceFromContext() {
+// true when at least one reference of the relation has a supporting sentence (msrc); also true when that cannot be found out
+async function _agentEdgeHasMsrc(cyEdge) {
+  var relId = cyEdge.data('relId'), relIds = cyEdge.data('relIds') || (relId ? [relId] : []);
+  var rows = (relId && typeof refsCache !== 'undefined' && refsCache[relId]) || null;
+  if (!rows || !rows.length) {
+    try { if (relIds.length) rows = await api('/api/references', { relationIds: relIds, sources: window._activeSourceFilter || undefined }); } catch (err) { return true; }
+  }
+  if (!rows || !rows.length) {
+    var raw = (graphData && graphData.edges || []).find(function(ge) { return String(ge.id) === String(cyEdge.id()); });
+    rows = raw && raw.properties && Array.isArray(raw.properties.references) ? raw.properties.references : [];
+  }
+  return (rows || []).some(function(r) { return String(r.msrc || r.sentence || '').trim() !== ''; });
+}
+
+async function summarizeEvidenceFromContext() {
   hideContextMenu();
   if (!contextTarget || contextTarget.type !== 'edge' || !cy) return;
   var e = cy.getElementById(contextTarget.id);
   if (!e || !e.length) return;
+  // no supporting sentences: nothing for the LLM to analyse, so nothing is sent to it
+  if (!(await _agentEdgeHasMsrc(e))) {
+    if (_agentCurrentMode !== 'summarize') switchAgentMode('summarize');
+    if (!_agentPanelOpen) toggleAgenticPanel();
+    _agentAppendMessage('assistant', 'There is nothing to analyze for the LLM in this relation: none of its references has a supporting sentence (msrc is empty). '
+      + 'Use "Summarize 10 recent articles" on the relation to read the literature instead.');
+    return;
+  }
   cy.elements().unselect();
   e.select();
   if (typeof updateSelectionInfo === 'function') updateSelectionInfo();
@@ -1215,7 +1337,7 @@ async function _agentNodeNames(cyNode) {
   var al = gn && gn.properties ? (gn.properties.Alias || gn.properties.alias) : null;
   if (al) (Array.isArray(al) ? al : String(al).split(';')).forEach(function(x) {
     x = String(x).trim();
-    if (x && names.indexOf(x) < 0 && names.length < 6) names.push(x);
+    if (x && names.indexOf(x) < 0 && names.length < 60) names.push(x);
   });
   // synonyms of the entity from the database (nodes of evidence graphs carry only a name): the articles often use another name, e.g. TDP-43 for TARDBP
   var urn = cyNode.data('URN') || cyNode.data('urn');
@@ -1225,7 +1347,7 @@ async function _agentNodeNames(cyNode) {
       var av = pr && pr.byUrn && pr.byUrn[String(urn)] ? pr.byUrn[String(urn)].Alias : '';
       String(av || '').split(/\s*\|\s*|;/).forEach(function(x) {
         x = x.trim();
-        if (x.length >= 3 && names.length < 10 && names.map(function(m) { return m.toLowerCase(); }).indexOf(x.toLowerCase()) < 0) names.push(x);
+        if (x.length >= 3 && names.length < 60 && names.map(function(m) { return m.toLowerCase(); }).indexOf(x.toLowerCase()) < 0) names.push(x);
       });
     } catch (e) { /* the name alone is used */ }
   }
@@ -1256,6 +1378,35 @@ async function _agentEdgeRefs(cyEdge) {
   return out;
 }
 
+// A ClinVar relation of a GeneticVariant: the variant is searched for by its own name and by the names and aliases of the protein it changes
+// (GeneticChange), which the articles use far more often than an rsID or an HGVS string.
+function _isClinVarRelation(cyEdge) {
+  var raw = (graphData && graphData.edges || []).find(function(ge) { return String(ge.id) === String(cyEdge.id()); });
+  var src = (raw && raw.properties && (raw.properties.Source != null ? raw.properties.Source : raw.properties.source)) || cyEdge.data('Source') || '';
+  return /clinvar/i.test(Array.isArray(src) ? src.join(';') : String(src));
+}
+// the protein names of a GeneticVariant (kept apart from its own names): they are searched only together with a variant word (mutation, ...)
+async function _variantExtraNames(cyNode) {
+  if (String(cyNode.data('NodeType') || '') !== 'GeneticVariant') return [];
+  var extra = [];
+  var urn = cyNode.data('URN') || cyNode.data('urn');
+  if (urn) {
+    try {
+      var r = await api('/api/literature/variant-terms', { urns: [String(urn)] });
+      var e = r && r.byUrn && r.byUrn[String(urn)];
+      if (e && Array.isArray(e.names)) extra = e.names.slice();
+    } catch (err) { /* the variant's own names are used */ }
+  }
+  var m = /\(([A-Za-z0-9-]{2,15})\):/.exec(String(cyNode.data('label') || ''));      // NM_015599.3(PGM3):c.1624T>G -> PGM3
+  if (m) extra.unshift(m[1]);
+  var seen = {}, out = [];
+  extra.forEach(function(x) {
+    x = String(x).trim();
+    if (x && !seen[x.toLowerCase()] && out.length < 30) { seen[x.toLowerCase()] = 1; out.push(x); }
+  });
+  return out;
+}
+
 function summarizeRecentArticlesFromContext() { return _summarizeRelationLiterature('articles'); }
 async function _summarizeRelationLiterature(kind) {
   hideContextMenu();
@@ -1264,6 +1415,8 @@ async function _summarizeRelationLiterature(kind) {
   if (!e || !e.length) return;
   var s = e.source(), t = e.target();
   var sn = await _agentNodeNames(s), tn = await _agentNodeNames(t);
+  var sx = [], tx = [];
+  if (sn.length && tn.length && _isClinVarRelation(e)) { sx = await _variantExtraNames(s); tx = await _variantExtraNames(t); }
   if (!sn.length || !tn.length) { showAlignHint('The relation has no entity names to search for.'); return; }
   if (_agentCurrentMode !== 'llm') switchAgentMode('llm');
   if (!_agentPanelOpen) toggleAgenticPanel();
@@ -1276,10 +1429,11 @@ async function _summarizeRelationLiterature(kind) {
   if (thinking) thinking.style.display = 'inline';
   try {
     var refs = await _agentEdgeRefs(e);
-    var r = await api(kind === 'methods' ? '/api/agent/relation-methods' : '/api/agent/relation-articles', { source: sn, target: tn, reltype: relType, effect: effect, count: 10, refs: refs, llm: {} });
+    var r = await api(kind === 'methods' ? '/api/agent/relation-methods' : '/api/agent/relation-articles', { source: sn, target: tn, source_extra: sx, target_extra: tx, reltype: relType, effect: effect, count: 10, refs: refs, llm: {} });
     var reply = r.reply || '(no reply)';
     _agentChatHistory.push({ role: 'assistant', content: reply });
-    _agentAppendMessage('assistant', reply);
+    _agentLinkTerms = _agentLinkTermsOf(sn, s.id()).concat(_agentLinkTermsOf(tn, t.id()));
+    try { _agentAppendMessage('assistant', reply); } finally { _agentLinkTerms = []; }
   } catch (err) {
     _agentAppendMessage('assistant', 'Could not summarize the ' + (kind === 'methods' ? 'methods' : 'articles') + ': ' + (err.message || err));
   } finally {
