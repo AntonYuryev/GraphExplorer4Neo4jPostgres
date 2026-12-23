@@ -58,6 +58,15 @@ let helmet;
 try { helmet = require('helmet'); } catch(e) {
   console.warn('[warn] helmet not installed — run `npm install` to enable security headers');
 }
+// Values that come from a request or a remote service are written to the log with line breaks removed (log injection).
+function _ls(v) { return String(v).replace(/\n/g, '').replace(/\r/g, ''); }
+// Removes leading and trailing double quotes without a backtracking regular expression.
+function _stripQuotes(v) { let q = String(v).trim(); while (q.charAt(0) === '"') q = q.slice(1); while (q.charAt(q.length - 1) === '"') q = q.slice(0, -1); return q; }
+// Quoted PostgreSQL identifier for SET search_path: a plain schema name only, anything else gives null.
+function _pgQuotedSchema(schema) { const s = String(schema || ''); return /^[A-Za-z_][A-Za-z0-9_$]{0,62}$/.test(s) ? '"' + s + '"' : null; }
+// Property names taken from a request must not be able to reach the object prototype.
+function _reEsc(v) { return String(v).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }
+function _badKey(k) { return k === '__proto__' || k === 'constructor' || k === 'prototype'; }
 const app = express();
 const REQUEST_BODY_LIMIT = '50mb';
 // Security headers: X-Content-Type-Options, X-Frame-Options, Referrer-Policy, etc.
@@ -248,7 +257,7 @@ let appSettings = loadAppSettings();
     // literal (not a named function/constant reference) — the only form
     // that has actually held up against CodeQL's js/log-injection check
     // in this file.
-    console.log(`[INFO] Migrated LLM config: created providers array from url "${String(llm.url).replace(/[\r\n]+/g, ' ')}"`);
+    console.log(`[INFO] Migrated LLM config: created providers array from url "${_ls(llm.url)}"`);
   }
 })();
 
@@ -466,7 +475,9 @@ function loadUsers() {
       console.log('\n========================================');
       console.log('First-run admin account created:');
       console.log('  Username: admin');
-      console.log('  One-time password: ' + firstAdminSecret);
+      // Shown once, on purpose, to whoever starts the server for the first time (the hash is all that is stored). It is written to
+      // stdout directly because it is a message to the operator, not a log record that a logger could forward or keep.
+      process.stdout.write('  One-time password: ' + firstAdminSecret + '\n');
       console.log('Log in and change this password now (Settings > Change Password). It is not stored anywhere in clear text.');
       console.log('========================================\n');
       return defaultUsers;
@@ -559,11 +570,15 @@ function saveUsers(users) {
       const pathwayCollection = cleanPathwayCollection(u.pathwayCollection);
       const llm = cleanLlm(u.llm);
       const medscan = cleanMedscan(u.medscan);
+      const sdKey = (typeof u.sdApiKey === 'string' && /^[A-Za-z0-9_-]{8,200}$/.test(u.sdApiKey)) ? u.sdApiKey : undefined;
+      const sdTok = (typeof u.sdInstToken === 'string' && /^[A-Za-z0-9_-]{8,200}$/.test(u.sdInstToken)) ? u.sdInstToken : undefined;
       if (neo4j)    entry.neo4j    = neo4j;
       if (postgres) entry.postgres = postgres;
       if (pathwayCollection) entry.pathwayCollection = pathwayCollection;
       if (llm)      entry.llm      = llm;
       if (medscan)  entry.medscan  = medscan;
+      if (sdKey)    entry.sdApiKey = sdKey;
+      if (sdTok)    entry.sdInstToken = sdTok;
       safe.push(entry);
     }
   }
@@ -588,7 +603,7 @@ function authMiddleware(req, res, next) {
     user = jwt.verify(header.slice(7), JWT_SECRET, { algorithms: ['HS256'] });
   } catch (jwtErr) {
     // say WHY (expired vs bad signature) and for which request, so an unexpected sign-out can be traced
-    console.warn('[auth] 401 %s %s: %s%s', req.method, req.originalUrl.split('?')[0], jwtErr.name, jwtErr.expiredAt ? ' (expired ' + jwtErr.expiredAt.toISOString() + ')' : '');
+    console.warn('[auth] 401 %s %s: %s%s', _ls(req.method), _ls(req.originalUrl.split('?')[0]), _ls(jwtErr.name), jwtErr.expiredAt ? ' (expired ' + jwtErr.expiredAt.toISOString() + ')' : '');
     return res.status(401).json({ error: 'Invalid or expired token' });
   }
   req.user = user;
@@ -903,8 +918,11 @@ function _setUserPair(username, name, pair) {
   if (username === '__proto__' || username === 'constructor' || username === 'prototype') throw new Error('Invalid user name');
   if (!appSettings.connectionPairs || typeof appSettings.connectionPairs !== 'object') appSettings.connectionPairs = {};
   if (!Object.prototype.hasOwnProperty.call(appSettings.connectionPairs, username)) appSettings.connectionPairs[username] = {};
-  if (pair === null) delete appSettings.connectionPairs[username][name];
-  else appSettings.connectionPairs[username][name] = pair;
+  const pairKey = String(name);
+  if (/^[\p{L}\p{N}_ .,()&:+\/-]{1,200}$/u.test(pairKey) && !_badKey(pairKey)) {
+    if (pair === null) delete appSettings.connectionPairs[username][pairKey];
+    else appSettings.connectionPairs[username][pairKey] = pair;
+  } else throw new Error('Invalid connection name');
   saveAppSettings(appSettings);
 }
 const _pairName = (p) => p.neo4j.database + '/' + p.postgres.database + ':' + p.postgres.schema;
@@ -1540,11 +1558,11 @@ app.get('/api/settings/my-medscan', dbLimiter, authMiddleware, (req, res) => {
   res.json({ installDir: m.installDir, license: m.license, licenseSet: !!m.license, cartridges: m.cartridges, available: _listCartridges(m.installDir) });
 });
 app.get('/api/settings/my-medscan-cartridges', dbLimiter, authMiddleware, (req, res) => {
-  res.json({ available: _listCartridges(String(req.query.dir || '').trim().replace(/^"+|"+$/g, '')) });
+  res.json({ available: _listCartridges(_stripQuotes(req.query.dir || '')) });
 });
 app.post('/api/settings/my-medscan', dbLimiter, authMiddleware, (req, res) => {
   const body = req.body || {};
-  const installDir = String(body.installDir || '').trim().replace(/^"+|"+$/g, '');
+  const installDir = _stripQuotes(body.installDir || '');
   const newLicense = String(body.license || '').trim();
   if (!installDir) return res.status(400).json({ error: 'Elsevier NLP Installation Directory is required.' });
   if (!fs.existsSync(installDir) || !fs.statSync(installDir).isDirectory()) {
@@ -1565,6 +1583,44 @@ app.post('/api/settings/my-medscan', dbLimiter, authMiddleware, (req, res) => {
     u.medscan = { installDir, license, cartridges: picked };
     saveUsers(users);
     res.json({ success: true });
+  } catch (err) {
+    res.status(500).json({ error: safeError(err) });
+  }
+});
+
+// ─── ScienceDirect (Elsevier API key) settings — personal to each user ──────────────────────────────────
+// The key is added by the server to the article-summary requests sent to the agent service; it is never returned to the browser.
+function _getSdKeyForUser(loginUsername) {
+  const u = loadUsers().find(x => x.username === loginUsername);
+  return String((u && u.sdApiKey) || '');
+}
+function _getSdTokenForUser(loginUsername) {
+  const u = loadUsers().find(x => x.username === loginUsername);
+  return String((u && u.sdInstToken) || '');
+}
+app.get('/api/settings/my-sciencedirect', dbLimiter, authMiddleware, (req, res) => {
+  res.json({ keySet: !!_getSdKeyForUser(req.user.username), tokenSet: !!_getSdTokenForUser(req.user.username) });
+});
+app.post('/api/settings/my-sciencedirect', dbLimiter, authMiddleware, (req, res) => {
+  const body = req.body || {};
+  const key = String(body.apiKey || '').trim();
+  const tok = String(body.instToken || '').trim();
+  if (!body.clear && key && !/^[A-Za-z0-9_-]{8,200}$/.test(key)) {
+    return res.status(400).json({ error: 'The API key must be 8-200 letters, digits, "-" or "_".' });
+  }
+  if (!body.clearToken && tok && !/^[A-Za-z0-9_-]{8,200}$/.test(tok)) {
+    return res.status(400).json({ error: 'The institutional token must be 8-200 letters, digits, "-" or "_".' });
+  }
+  try {
+    const users = loadUsers();
+    const u = users.find(x => x.username === req.user.username);
+    if (!u) return res.status(404).json({ error: 'User not found' });
+    if (body.clear) { delete u.sdApiKey; delete u.sdInstToken; }     // removing the key removes the token too: it only works together with a key
+    else if (key) u.sdApiKey = key;          // blank = keep the saved key
+    if (body.clearToken) delete u.sdInstToken;
+    else if (tok && !body.clear) u.sdInstToken = tok;
+    saveUsers(users);
+    res.json({ success: true, keySet: !!u.sdApiKey, tokenSet: !!u.sdInstToken });
   } catch (err) {
     res.status(500).json({ error: safeError(err) });
   }
@@ -2321,7 +2377,7 @@ app.post('/api/pathways/annotation', dbLimiter, authMiddleware, async (req, res)
   const cleanProps = Object.create(null);
   for (const [k, v] of Object.entries(properties)) {
     const key = String(k).trim();
-    if (key) cleanProps[key] = String(v);
+    if (key && /^[\p{L}\p{N}_ .,()&:+\/'%#-]{1,200}$/u.test(key) && !_badKey(key)) cleanProps[key] = String(v);
   }
 
   // CodeQL-idiomatic sanitizer, matching save-graph-as' own resnetType read:
@@ -2419,7 +2475,7 @@ function _pwSanitizeGraphSavePayload(graphData, properties) {
   const cleanProps = Object.create(null);
   for (const [k, v] of Object.entries(properties || {})) {
     const key = String(k).trim();
-    if (key) cleanProps[key] = String(v);
+    if (key && /^[\p{L}\p{N}_ .,()&:+\/'%#-]{1,200}$/u.test(key) && !_badKey(key)) cleanProps[key] = String(v);
   }
   return { graphData: { nodes, edges }, properties: cleanProps };
 }
@@ -2598,9 +2654,7 @@ app.post('/api/pathways/save-graph-as', dbLimiter, authMiddleware, (req, res) =>
     // filename (no path separators or traversal characters possible, per
     // _pwSafeFilename) onto the already-verified-canonical target directory.
     const outPath = path.join(canonicalTargetDir, _pwSafeFilename(pathwayName) + '.graph.json');
-    if (fs.existsSync(outPath)) {
-      return res.status(409).json({ error: `A pathway named "${pathwayName}" already exists in that folder — choose a different name or folder.` });
-    }
+    // no existence check here: the write below uses flag 'wx' and fails with EEXIST when the file is already there
 
     let resnetType = 'Pathway';
     if (canonicalSourceFile && String(canonicalSourceFile).toLowerCase().endsWith('.graph.json')) {
@@ -2619,7 +2673,8 @@ app.post('/api/pathways/save-graph-as', dbLimiter, authMiddleware, (req, res) =>
       positions: (positions && typeof positions === 'object') ? positions : {},
       savedAt: new Date().toISOString(),
     };
-    fs.writeFileSync(outPath, JSON.stringify(pathwayData));
+    try { fs.writeFileSync(outPath, JSON.stringify(pathwayData), { flag: 'wx' }); }
+    catch (e) { if (e && e.code === 'EEXIST') return res.status(409).json({ error: `A pathway named "${pathwayName}" already exists in that folder — choose a different name or folder.` }); throw e; }
 
     const relDir = path.relative(dir, targetDir).split(path.sep).join('/');
     const outSubfolder = relDir === '.' ? '' : relDir;
@@ -2695,12 +2750,10 @@ app.post('/api/pathways/save-alias-as', dbLimiter, authMiddleware, (req, res) =>
     // filename (no path separators or traversal characters possible, per
     // _pwSafeFilename) onto the already-verified-canonical target directory.
     const outPath = path.join(canonicalTargetDir, _pwSafeFilename(name) + '.alias.json');
-    if (fs.existsSync(outPath)) {
-      return res.status(409).json({ error: `A pathway or alias named "${name}" already exists in that folder — choose a different name or folder.` });
-    }
 
     const aliasData = { name, aliasTargetUrn, savedAt: new Date().toISOString() };
-    fs.writeFileSync(outPath, JSON.stringify(aliasData));
+    try { fs.writeFileSync(outPath, JSON.stringify(aliasData), { flag: 'wx' }); }
+    catch (e) { if (e && e.code === 'EEXIST') return res.status(409).json({ error: `A pathway or alias named "${name}" already exists in that folder — choose a different name or folder.` }); throw e; }
 
     // Resolve the target immediately (against this user's already-loaded
     // index) so Browse shows a correctly-linked alias right away, rather
@@ -3327,6 +3380,37 @@ app.post('/api/nodes/load-properties', dbLimiter, authMiddleware, async (req, re
   res.json({ byNodeId, byUrn });
 });
 
+// ─── Literature search terms of GeneticVariants ─────────────────────────────────────────────────────────
+// POST /api/literature/variant-terms  { urns: [...] }  ->  { byUrn: { urn: { names: [protein names, then their aliases] } } }
+// A variant named by an rsID or an HGVS string is rarely found in articles by that name; the protein it changes (GeneticChange relation)
+// is: its name and aliases are added to the article search.
+app.post('/api/literature/variant-terms', dbLimiter, authMiddleware, async (req, res) => {
+  const urns = (Array.isArray((req.body || {}).urns) ? req.body.urns : []).map(String).filter(u => u.length > 0 && u.length < 500).slice(0, 4);
+  const byUrn = new Map();
+  if (!urns.length) return res.json({ byUrn: {} });
+  const asList = v => (Array.isArray(v) ? v : String(v == null ? '' : v).split(/\s*\|\s*|;/)).map(x => String(x).trim()).filter(Boolean);
+  const session = req.neo4j.driver.session({ database: req.neo4j.database });
+  try {
+    for (const urn of urns) {
+      const r = await session.run('MATCH (v {URN: $urn})-[:GeneticChange]-(p) RETURN p.Name AS name, p.Alias AS alias LIMIT 5', { urn });
+      const prim = [], alias = [];
+      r.records.forEach(rec => { prim.push(...asList(rec.get('name'))); alias.push(...asList(rec.get('alias'))); });
+      const seen = new Set(), names = [];
+      for (const n of prim.concat(alias)) {
+        const k = n.toLowerCase();
+        if (n.length >= 2 && n.length <= 80 && !seen.has(k)) { seen.add(k); names.push(n); }
+        if (names.length >= 20) break;
+      }
+      byUrn.set(urn, { names });
+    }
+    res.json({ byUrn: Object.fromEntries(byUrn) });
+  } catch (err) {
+    res.status(500).json({ error: safeError(err) });
+  } finally {
+    await session.close();
+  }
+});
+
 // ─── Node connectivity (total edge count in Neo4j) ────────────────────────────
 // POST /api/nodes/connectivity
 // Body: { urns: [...] }
@@ -3655,7 +3739,7 @@ app.post('/api/sql-query', dbLimiter, authMiddleware, async (req, res) => {
     // CREATE INDEX CONCURRENTLY can't run inside a transaction block, so for
     // that one case use a session-level SET and RESET it before releasing.
     const useTx = !/^\s*CREATE\s+INDEX\s+CONCURRENTLY/i.test(sql);
-    const qSchema = req.pg.schema ? '"' + String(req.pg.schema).replace(/"/g, '""') + '"' : null;
+    const qSchema = req.pg.schema ? _pgQuotedSchema(req.pg.schema) : null;   // a plain identifier or nothing
     const client = await req.pg.pool.connect();
     try {
       // Everything except CREATE INDEX runs in a READ ONLY transaction, so even a statement that slips past the
@@ -3689,7 +3773,9 @@ const C2S_MAX_IDS  = 3000000;   // ids taken from Neo4j
 const C2S_MAX_ROWS = 5000;      // rows sent to the browser
 
 // same length as q, with the contents of '..' / ".." strings and the comments blanked out
+const C2S_MAX_QUERY_CHARS = 200000;   // longest Cypher text accepted by Cypher2SQL
 function _c2sMask(q) {
+  if (q.length > C2S_MAX_QUERY_CHARS) q = q.slice(0, C2S_MAX_QUERY_CHARS);
   let out = '', i = 0;
   while (i < q.length) {
     const c = q[i];
@@ -3713,6 +3799,7 @@ function _c2sMask(q) {
 function _c2sAnalyze(cypherIn) {
   const q = String(cypherIn || '').trim().replace(/;\s*$/, '').trim();
   if (!q) return { error: 'Write a Cypher query first.' };
+  if (q.length > C2S_MAX_QUERY_CHARS) return { error: 'The Cypher query is too long (more than ' + C2S_MAX_QUERY_CHARS + ' characters).' };
   const m = _c2sMask(q);
   if (m.includes(';')) return { error: 'Only one Cypher statement is allowed (no semicolons).' };
   const depth = new Array(q.length + 1).fill(0);
@@ -3765,8 +3852,8 @@ function _c2sAnalyze(cypherIn) {
     const vm = /^`?(\w+)`?$/.exec(p.expr);
     if (!vm) return;
     const v = vm[1];
-    if (new RegExp('\\[\\s*`?' + v + '`?\\s*[:\\]*{|\\s]').test(pre)) rels.push(v);
-    else if (new RegExp('\\(\\s*`?' + v + '`?\\s*[:){\\s]').test(pre)) nodes.push(v);
+    if (new RegExp('\\[\\s*`?' + _reEsc(v) + '`?\\s*[:\\]*{|\\s]').test(pre)) rels.push(v);
+    else if (new RegExp('\\(\\s*`?' + _reEsc(v) + '`?\\s*[:){\\s]').test(pre)) nodes.push(v);
   });
   if (!rels.length && !nodes.length) {
     return { error: 'The RETURN clause does not return a relation or a node variable, so the ids cannot be added automatically. Write RETURN r.RelationID AS RelationID (relations) or RETURN n.NodeID AS NodeID (entities).' };
@@ -3796,9 +3883,10 @@ function _c2sAnalyze(cypherIn) {
 // Entries are identified by their ISO timestamp plus the decoded text field(s); only the first
 // matching line is removed. Lines are NDJSON (v:2 = base64 text) or legacy TSV (date \t query \t count).
 function _historyDeleteEntry(file, date, texts, fields) {
-  if (!fs.existsSync(file)) return false;
+  let raw;
+  try { raw = fs.readFileSync(file, 'utf8'); } catch (e) { if (e && e.code === 'ENOENT') return false; throw e; }
   const dec = (o, v) => (o.v === 2 ? (() => { try { return Buffer.from(String(v || ''), 'base64').toString('utf8'); } catch (_) { return ''; } })() : String(v || ''));
-  const lines = fs.readFileSync(file, 'utf8').split('\n');
+  const lines = raw.split('\n');
   let removed = false;
   const kept = lines.filter(line => {
     if (removed || !line.trim()) return true;
@@ -3811,7 +3899,11 @@ function _historyDeleteEntry(file, date, texts, fields) {
     if (d === date && t.length === texts.length && t.every((x, i) => x === texts[i])) { removed = true; return false; }
     return true;
   });
-  if (removed) fs.writeFileSync(file, kept.join('\n'), 'utf8');
+  if (removed) {   // written to a temporary file and renamed, so a reader never sees a half-written history
+    const tmp = file + '.' + process.pid + '.tmp';
+    fs.writeFileSync(tmp, kept.join('\n'), 'utf8');
+    fs.renameSync(tmp, file);
+  }
   return removed;
 }
 function _historyDeleteRoute(file, fields) {
@@ -3970,7 +4062,7 @@ app.post('/api/cypher2sql/run', dbLimiter, authMiddleware, adminMiddleware, asyn
 
     // ── Postgres (read-only transaction)
     job.phase = 'sql'; job.phaseStartedAt = Date.now();
-    const qSchema = req.pg.schema ? '"' + String(req.pg.schema).replace(/"/g, '""') + '"' : null;
+    const qSchema = req.pg.schema ? _pgQuotedSchema(req.pg.schema) : null;   // a plain identifier or nothing
     const client = await req.pg.pool.connect();
     try {
       job.pid = client.processID;
@@ -5121,7 +5213,7 @@ function _pushSchemaToAgentNow(schema, neo4jConn, username, pgConn, done) {
     // this check does not reliably trace a sanitizing transformation across
     // a statement boundary, even one line earlier; it needs to see the
     // .replace() happening inline within the sink call's own arguments.
-    console.warn('[agent] schema push failed:', String((e && e.message) || 'unknown error').replace(/[\r\n]+/g, ' '));
+    console.warn('[agent] schema push failed:', _ls((e && e.message) || 'unknown error'));
   });
   // `body` includes credentials read from settings.json (neo4jCfg/pgCfg/llmCfg
   // above) — CodeQL flags this as "file data in outbound network request"
@@ -5183,8 +5275,9 @@ function _enrichCurrentGraphWithReferences(body) {
   // Source 1: Extract from _graphData if provided
   if (body._graphData && body._graphData.edges && Array.isArray(body._graphData.edges)) {
     body._graphData.edges.forEach(gde => {
-      if (gde.id && gde.properties && Array.isArray(gde.properties.references)) {
-        refsByEdgeId[gde.id] = gde.properties.references;
+      const eid = gde.id ? String(gde.id) : '';
+      if (/^[\w.:-]{1,120}$/.test(eid) && gde.properties && Array.isArray(gde.properties.references)) {
+        refsByEdgeId[eid] = gde.properties.references;
       }
     });
   }
@@ -5236,6 +5329,12 @@ app.all('/api/agent/*', dbLimiter, authMiddleware, async (req, res) => {
     const ms = _getMedscanForUser(req.user.username);
     req.body.license = ms.license;
     req.body.install_dir = ms.installDir;
+  }
+
+  // ScienceDirect: the user's own Elsevier API key is added here (never taken from the browser)
+  if (req.body && (agentPath.startsWith('/relation-articles') || agentPath.startsWith('/relation-methods'))) {
+    req.body.sd_api_key = _getSdKeyForUser(req.user.username);
+    req.body.sd_inst_token = _getSdTokenForUser(req.user.username);
   }
 
   // Enrich current_graph: inline refs (sync) then DB refs (async, server-side)
@@ -5295,7 +5394,7 @@ app.all('/api/agent/*', dbLimiter, authMiddleware, async (req, res) => {
     // boundary even one line earlier (confirmed empirically at this exact
     // spot), so the literal .replace() chain has to live directly in the
     // console.error() argument list itself.
-    console.error('[agent proxy] error:', String(e && e.message).replace(/[\r\n]+/g, ' '));
+    console.error('[agent proxy] error:', _ls(e && e.message));
     _agentReady = false; _agentHasSchema.clear();
     // Kick the sidecar back up immediately if the upstream socket broke.
     // This covers cases where the process died after initial readiness.
@@ -6299,6 +6398,19 @@ app.get('/api/import/rnef/progress', dbLimiter, authMiddleware, (req, res) => {
 //   POST /api/ranking/indications/stop
 //   GET  /api/ranking/indications/result?sheet=NAME one sheet as { columns, rows }
 //   GET  /api/ranking/indications/export            the .xlsx written by the runner (sheet "Input" + one sheet per tab)
+// Path of one ranking result sheet: the name is a plain file name (letters, digits, space, _ . -) and the resolved path must stay inside
+// the sheets folder of the job; anything else gives null, which no later fs call treats as an existing file.
+function _safeSheetName(v) {   // '' when the name is not a plain sheet name
+  const name = path.basename(String(v || ''));
+  return /^[\w .,()&+-]{1,120}$/.test(name) && !name.includes('..') ? name : '';
+}
+function _sheetPath(outDir, sname) {
+  const name = _safeSheetName(sname);
+  if (!name) return null;
+  const base = path.resolve(String(outDir), 'sheets');
+  const full = path.resolve(base, name + '.json');
+  return full.startsWith(base + path.sep) ? full : null;
+}
 const RANKING_RUNNER      = process.env.RANKING_RUNNER || path.join(__dirname, 'ranking_runner.py');
 const RANKING_CONFIG_FILE = process.env.RANKING_TARGETS_CONFIG ||
   path.join(__dirname, 'ResnetGraph', 'ElsevierAPI', 'api', 'ResnetAPI', 'targets_config.json');
@@ -6361,24 +6473,26 @@ function _cleanRankingConfig(raw) {
   const clean1 = (x) => String(x).replace(/[\u0000-\u001f]/g, ' ').trim();
   let targetNames = targets;
   if (raw.target_names && !Array.isArray(raw.target_names) && typeof raw.target_names === 'object') {
-    targetNames = {};
+    const tnMap = new Map();   // a Map, so that no request-supplied name can ever address the object prototype
     for (const [k, v] of Object.entries(raw.target_names)) {
       const n = clean1(k), w = Number(v);
       if (!inT.has(n.toLowerCase())) continue;
       if (!isFinite(w) || w < 0 || w > 1) throw new Error('Weight of "' + n + '" must be a number from 0 to 1.');
-      targetNames[n] = w;
+      tnMap.set(n, w);
     }
+    targetNames = Object.fromEntries(tnMap);
   }
   let partners;
   if (raw.partners && typeof raw.partners === 'object' && !Array.isArray(raw.partners)) {
-    partners = {};
+    const pMap = new Map();
     for (const [k, c2p] of Object.entries(raw.partners)) {
       const n = clean1(k);
       if (!inT.has(n.toLowerCase()) || !c2p || typeof c2p !== 'object') continue;
-      partners[n] = {};
-      for (const [pc, pn] of Object.entries(c2p)) partners[n][clean1(pc).slice(0, 60) || 'target_partner'] = strList(pn, 'Partners of ' + n, 100, 200);
+      const inner = new Map();
+      for (const [pc, pn] of Object.entries(c2p)) inner.set(clean1(pc).slice(0, 60) || 'target_partner', strList(pn, 'Partners of ' + n, 100, 200));
+      pMap.set(n, Object.fromEntries(inner));
     }
-    if (!Object.keys(partners).length) partners = undefined;
+    partners = pMap.size ? Object.fromEntries(pMap) : undefined;
   }
   const out = {
     targets,
@@ -6508,7 +6622,7 @@ app.post('/api/ranking/indications/start', dbLimiter, authMiddleware, (req, res)
     else if (code !== 0) job.error = `The ranking script exited with code ${code}. See the log file ${job.logFile}.`;
     if (job.error) { try { fs.rmSync(outDir, { recursive: true, force: true }); } catch (e) {} }   // nothing worth keeping
     else { try { _writeRankingMeta(job, username, cfg); } catch (e) { console.error('[ranking] meta.json:', e.message); } }
-    console.log(`[ranking] ${username}: ${job.error ? 'FAILED: ' + job.error : 'finished'} after ${_fmtDuration(job.endedAt - job.startedAt)}`);
+    console.log(`[ranking] ${username}: ${job.error ? 'FAILED: ' + _ls(job.error) : 'finished'} after ${_fmtDuration(job.endedAt - job.startedAt)}`);
   };
   child.on('error', (err) => finish(-1, `Could not start Python (${PYTHON_CMD}): ${err.message}`));
   child.on('close', (code) => finish(code, null));
@@ -6693,8 +6807,8 @@ app.get('/api/ranking/indications/result', dbLimiter, authMiddleware, async (req
   const r = _rankingResultFile(req, 'result.json');
   if (!r) return res.status(404).json({ error: 'There is no ranking result. Run the ranking first.' });
   try {
-    const sname = path.basename(String(req.query.sheet || ''));
-    const sfile = path.join(r.job.outDir, 'sheets', sname + '.json');
+    const sname = _safeSheetName(req.query.sheet);
+    const sfile = _sheetPath(r.job.outDir, sname);
     let whole = null;
     try { whole = JSON.parse(fs.readFileSync(r.p, 'utf8')); } catch (e) { /* index is small */ }
     const rowsInSheet = whole && whole.sheets && whole.sheets[sname] ? (typeof whole.sheets[sname].rows === 'number' ? whole.sheets[sname].rows : (whole.sheets[sname].rows || []).length) : 0;
@@ -6746,9 +6860,9 @@ app.get('/api/ranking/indications/urns', dbLimiter, authMiddleware, async (req, 
   const r = _rankingResultFile(req, 'result.json');
   if (!r) return res.status(404).json({ error: 'There is no ranking result. Run the ranking first.' });
   try {
-    const sname = path.basename(String(req.query.sheet || ''));
+    const sname = _safeSheetName(req.query.sheet);
     let columns = null, rows = null;
-    const sfile = path.join(r.job.outDir, 'sheets', sname + '.json');
+    const sfile = _sheetPath(r.job.outDir, sname);
     const pagesDir = path.join(r.job.outDir, 'sheets', sname + '.pages');
     if (fs.existsSync(pagesDir) || !fs.existsSync(sfile)) {
       const whole = JSON.parse(fs.readFileSync(r.p, 'utf8'));
@@ -6784,7 +6898,7 @@ app.post('/api/ranking/indications/result/filter', dbLimiter, authMiddleware, as
   const r = _rankingResultFile(req, 'result.json');
   if (!r) return res.status(404).json({ error: 'There is no ranking result. Run the ranking first.' });
   try {
-    const sname = path.basename(String((req.body || {}).sheet || ''));
+    const sname = _safeSheetName((req.body || {}).sheet);
     const pdir = await _ensurePages(r.job, sname);
     if (!pdir) return res.status(404).json({ error: 'No such sheet.' });
     const idx = _readPagesIndex(pdir);
@@ -7591,7 +7705,8 @@ app.post('/api/relation-citation/distribution', dbLimiter, authMiddleware, async
     const asked = Array.isArray((req.body || {}).relTypes) ? req.body.relTypes.map(String) : [];
     const relTypes = asked.filter(t => known.has(t) && !RELATION_CITATION_SKIP.has(t.toLowerCase()));   // names go into Cypher: schema types only
     if (!relTypes.length) return res.status(400).json({ error: 'Select at least one relation type.' });
-    const bins = Math.max(10, Math.min(400, parseInt((req.body || {}).bins, 10) || 100));
+    const bins = parseInt((req.body || {}).bins, 10) || 100;
+    if (!(bins >= 10 && bins <= 400)) return res.status(400).json({ error: 'The number of bins must be from 10 to 400.' });
     const num = v => (v && typeof v.toNumber === 'function') ? v.toNumber() : Number(v);
     const run = async (query, params) => {
       const session = req.neo4j.driver.session({ database: req.neo4j.database, defaultAccessMode: 'READ' });
@@ -8602,7 +8717,7 @@ app.post('/api/graph/ontology-children', dbLimiter, authMiddleware, async (req, 
       r.value.nodesMap.forEach((v, k) => { if (!nodesMap.has(k)) nodesMap.set(k, v); });
       r.value.edgesMap.forEach((v, k) => { if (!edgesMap.has(k)) edgesMap.set(k, v); });
     } else {
-      console.error('ontology-children error:', safe[idx].urn, r.reason && r.reason.message);
+      console.error('ontology-children error:', _ls(safe[idx].urn), _ls(r.reason && r.reason.message));
     }
   });
   res.json({ nodes: Array.from(nodesMap.values()), edges: Array.from(edgesMap.values()) });
@@ -9522,7 +9637,7 @@ app.post('/api/ontology/batch-counts', dbLimiter, authMiddleware, async (req, re
 
   const entries = settled.map((r, i) => {
     if (r.status === 'fulfilled') return { urn: safeUrns[i], count: r.value };
-    console.error('ontology-batch-counts branch error:', safeUrns[i], r.reason && r.reason.message);
+    console.error('ontology-batch-counts branch error:', _ls(safeUrns[i]), _ls(r.reason && r.reason.message));
     return { urn: safeUrns[i], count: 0 };
   });
   res.json({ entries });
