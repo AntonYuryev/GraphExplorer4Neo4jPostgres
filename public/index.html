@@ -76,7 +76,7 @@
             <div class="settings-item" onclick="openDatabasesDialog();closeSettingsMenu()">Database</div>
             <div class="settings-item" id="settings-llm-item" onclick="openLLMSettings();closeSettingsMenu()">Agentic AI / LLM</div>
             <div class="settings-item" onclick="openMyPathwayCollectionSettings();closeSettingsMenu()">Pathway Collection</div>
-            <div class="settings-item" onclick="openMedscanSettings();closeSettingsMenu()">Medscan</div>
+            <div class="settings-item" onclick="openMedscanSettings();closeSettingsMenu()">Elsevier</div>
           </div>
         </div>
       </div>
@@ -871,7 +871,7 @@
       <h3>Database → Node citation count</h3>
       <p style="font-size:11px;color:#7a8099;margin-bottom:8px">
         For each ticked relation type, counts the distinct references of every node's relations of that type and stores the number with the node in Postgres
-        (<code>Citation count (&lt;relation type&gt;)</code>). Only nodes that have at least one relation of the type are updated. Ontological relations (is_a, part_of, derivative_of) are not listed.
+        (<code>Citation density (&lt;relation type&gt;)</code>). Only nodes that have at least one relation of the type are updated. Ontological relations (is_a, part_of, derivative_of) are not listed.
       </p>
       <div id="nc-error" class="error-msg" style="display:none"></div>
       <div style="display:flex;gap:8px;align-items:center;margin-bottom:6px;font-size:12px">
@@ -1395,21 +1395,40 @@
 <!-- Medscan settings modal (personal to each user) -->
 <div id="medscan-modal" class="modal-backdrop" style="display:none">
   <div class="modal-box" style="min-width:460px" onclick="event.stopPropagation()">
-    <h3>Medscan</h3>
+    <h3>Elsevier</h3>
+    <div style="display:flex;gap:4px;border-bottom:1px solid #2a2f45;margin-bottom:10px">
+      <button type="button" id="els-tab-btn-nlp" class="btn-ghost" style="border-radius:6px 6px 0 0;font-weight:600" onclick="elsSelectTab('nlp')">NLP</button>
+      <button type="button" id="els-tab-btn-sd" class="btn-ghost" style="border-radius:6px 6px 0 0" onclick="elsSelectTab('sd')">ScienceDirect</button>
+    </div>
+    <div id="msc-error" class="error-msg" style="display:none"></div>
+    <div id="msc-success" class="success-msg" style="display:none"></div>
+    <div id="els-tab-nlp">
     <p style="font-size:11px;color:#7a8099;margin-bottom:10px">
       The local Elsevier NLP (Medscan) installation that marks up the entities of the text in the Text2graph chat (<b>Find entities</b>). Personal to your account.
     </p>
-    <div id="msc-error" class="error-msg" style="display:none"></div>
-    <div id="msc-success" class="success-msg" style="display:none"></div>
     <label style="font-size:12px;color:#7a8099">Elsevier NLP License Key (-t)</label>
     <input type="password" id="msc-license" placeholder="" autocomplete="new-password">
     <label style="font-size:12px;color:#7a8099;margin-top:8px;display:block">Elsevier NLP Installation Directory (as seen by the server)</label>
     <input type="text" id="msc-dir" placeholder="e.g. C:\NLPmanager\MEDSCAN" autocomplete="off" onchange="refreshMedscanCartridges()">
     <label style="font-size:12px;color:#7a8099;margin-top:8px;display:block">Cartridges to mark up the text with (the markups of the ticked ones are compared)</label>
     <div id="msc-cartridges" style="font-size:12px;color:#c8ccdc;display:grid;grid-template-columns:1fr 1fr;gap:2px 12px;margin-top:4px"></div>
+    </div>
+    <div id="els-tab-sd" style="display:none">
+      <p style="font-size:11px;color:#7a8099;margin-bottom:10px">
+        Your Elsevier API key (from <b>dev.elsevier.com</b>). <b>Summarize 10 recent articles</b> then searches ScienceDirect together with Europe PMC, in parallel. The key is stored on the server for your account only and is never shown again.
+      </p>
+      <label style="font-size:12px;color:#7a8099">API key</label>
+      <input type="password" id="sd-api-key" placeholder="" autocomplete="new-password">
+      <div id="sd-key-status" style="font-size:11px;color:#7a8099;margin-top:4px"></div>
+      <label style="font-size:12px;color:#7a8099;margin-top:10px;display:block">Institutional token (optional)</label>
+      <input type="password" id="sd-inst-token" placeholder="" autocomplete="new-password">
+      <div style="font-size:11px;color:#7a8099;margin-top:4px">With an institutional token (sent as <b>X-ELS-Insttoken</b> together with the API key) the full text of both open-access and subscribed ScienceDirect articles can be downloaded, as the Elsevier Developer Portal allows for text and data mining. Without it only open-access articles are available in full.</div>
+      <div id="sd-token-status" style="font-size:11px;color:#7a8099;margin-top:4px"></div>
+      <button type="button" class="btn-ghost" style="margin-top:6px" onclick="clearSdKey()">Remove saved key and token</button>
+    </div>
     <div class="modal-actions">
       <button class="btn-ghost" onclick="closeMedscanSettings()">Cancel</button>
-      <button class="btn-primary" id="msc-save-btn" onclick="saveMedscanSettings()">Save</button>
+      <button class="btn-primary" id="msc-save-btn" onclick="saveElsevierSettings()">Save</button>
     </div>
   </div>
 </div>
