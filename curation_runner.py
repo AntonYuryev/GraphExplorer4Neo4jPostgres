@@ -15,6 +15,7 @@ Every line printed here is streamed by the App into the Curate run's messages, w
 logs/curation_logs, so this runner has no log file of its own.
 """
 import json
+import logging
 import os
 import sys
 import time
@@ -53,6 +54,14 @@ def bibliometric_credibility(APIconfig: dict):
     print(f"\033[94mTotal execution time: {execution_time(start)}\033[0m", flush=True)
 
 
+class _HidePropertyMissing(logging.Filter):
+    """The neo4j driver logs a warning for every query that names a property no relation has yet (for example the first run of
+    "Bibliometric credibility" reads the property it is about to create). It is expected and only clutters the run's messages;
+    other notifications from the server are still shown."""
+    def filter(self, record: logging.LogRecord) -> bool:
+        return 'property key does not exist' not in record.getMessage()
+
+
 def main() -> int:
     for stream in (sys.stdout, sys.stderr):
         try:
@@ -72,6 +81,7 @@ def main() -> int:
     except OSError:
         pass
 
+    logging.getLogger('neo4j.notifications').addFilter(_HidePropertyMissing())
     sys.stderr = sys.stdout          # library warnings/tracebacks also reach the run's messages
     try:
         if job.get('operation') == 'bibliometric':
