@@ -2969,6 +2969,9 @@ function showSankeyAsGraph() {
 var S2C_MAX_IDS = 2000000;   // ids sent to the server in one request body (limit 50 MB, about 22 bytes per id)
 
 function openSql2CypherDialog() {
+  // the progress text of an earlier run ("... running the Cypher query") is not shown again when the dialog is reopened; a run that is still going on keeps its message
+  var _rb = document.getElementById('s2c-run-btn');
+  if (!_rb || !_rb.disabled) _s2cStatus('');
   document.getElementById('s2c-modal').style.display = 'flex';
   setTimeout(function() { document.getElementById('s2c-input').focus(); }, 50);
 }
@@ -3144,6 +3147,7 @@ async function runSql2Cypher() {
     // query matches first (a scan of every relation, slow) cannot change the outcome: run it directly.
     var _sqlLimit = /\bLIMIT\s+(\d+)(?:\s+OFFSET\s+\d+)?$/i.exec((function (q) { q = q.trim(); while (q.charAt(q.length - 1) === ';') q = q.slice(0, -1).trim(); return q; })(sql));   // trailing ';' and blanks are removed first, so the pattern needs no backtracking-prone \s*;?\s*$
     await runQuery(false, { skipCount: !!_sqlLimit && parseInt(_sqlLimit[1], 10) < 1000, parts: queryParts });
+    _s2cStatus('');      // the run is over: the progress message must not stay in the dialog
   } catch (err) {
     _s2cStatus(err.message || String(err), 'error');
   } finally {
@@ -18047,11 +18051,11 @@ function rcPairRenderVisual() {
       + '</div>';
     }
     return '<div style="display:flex;flex-direction:column;align-items:center;flex:1;min-width:0">'
-      + '<div onclick="rcPairEditNode(\'' + side + '\')" title="Click to replace this entity with another one from the database" style="cursor:pointer;background:#1a2040;border:1px solid #3a4060;border-radius:7px;padding:10px 12px;width:100%;box-sizing:border-box;text-align:center">'
-        + (n.nodeType ? '<div style="font-size:10px;color:#4f8ef7;margin-bottom:3px">' + escHtml(n.nodeType) + '</div>' : '')
+      + '<div onclick="rcPairEditNode(\'' + side + '\')" title="Click to replace this entity with another one from the database" style="cursor:pointer;background:#1a2040;border:1px solid #3a4060;border-radius:7px;padding:5px 10px;width:100%;box-sizing:border-box;text-align:center">'
+        + ((roleLabel || n.nodeType) ? '<div style="font-size:10px;color:#4f8ef7;margin-bottom:1px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">'
+            + (roleLabel ? '<span style="color:#9aa3c0">' + escHtml(roleLabel) + '</span>' + (n.nodeType ? ' \u00b7 ' : '') : '') + escHtml(n.nodeType || '') + '</div>' : '')
         + '<div style="font-size:13px;color:#e0e4f4;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="' + escHtml(n.label) + '">' + escHtml(n.label) + '</div>'
       + '</div>'
-      + (roleLabel ? '<div style="font-size:10px;color:#7a8099;margin-top:5px">' + roleLabel + '</div>' : '')
     + '</div>';
   }
 
