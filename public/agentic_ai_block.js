@@ -570,12 +570,12 @@ function _hgvsPieces(name) {
   }
   return out;
 }
-function _agentLinkTermsOf(names, nodeId) {
+function _agentLinkTermsOf(names, nodeId, urn) {
   var out = [], seen = {};
   function add(t) {
     t = String(t || '').trim();
     if (t.length < 3 || seen[t.toLowerCase()]) return;
-    seen[t.toLowerCase()] = 1; out.push({ term: t, id: nodeId });
+    seen[t.toLowerCase()] = 1; out.push({ term: t, id: nodeId, urn: urn || '' });      // the node's URN travels with the link: node ids differ in another subgraph tab
   }
   (names || []).forEach(function (n, i) {
     var h = _hgvsPieces(n);
@@ -592,32 +592,28 @@ function _agentAppendLinked(container, text) {
   var ID_SRC = /PMID\s*[:#]?\s*(\d{5,9})|\b(PMC\d{4,9})\b|(?:\bDOI\s*[:#]?\s*)?\b(10\.\d{4,9}\/[^\s,;"'<>()\[\]]+)/.source;
   var ents = (_agentLinkTerms || []).slice().sort(function (a, b) { return b.term.length - a.term.length; });
   var termToId = {};
-  ents.forEach(function (x) { if (!(x.term.toLowerCase() in termToId)) termToId[x.term.toLowerCase()] = x.id; });
+  ents.forEach(function (x) { if (!(x.term.toLowerCase() in termToId)) termToId[x.term.toLowerCase()] = x; });
   var ID_RE = new RegExp(ID_SRC + (ents.length ? '|(?<![A-Za-z0-9])(' + ents.map(function (x) { return x.term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }).join('|') + ')(?![A-Za-z0-9])' : ''), 'gi');
-  function nodeLink(label, id) {
-    var el = document.createElement('span');
-    el.textContent = label; el.title = 'Click to select "' + label + '" on the graph';
-    el.style.cssText = 'color:#a8e6a8;border-bottom:1px dotted #6ab88a;cursor:pointer;font-weight:500';
-    el.onclick = function (ev) {
-      ev.stopPropagation();
-      if (!cy || typeof cy.nodes !== 'function') return;
-      var targets = cy.$id(String(id));
-      if (targets && targets.length) {
-        var urn = targets.first().data('URN');
-        if (urn) targets = cy.nodes().filter(function (n) { return String(n.data('URN') || '') === String(urn); });
-        cy.elements().unselect(); targets.select();
-        if (typeof updateSelectionInfo === 'function') updateSelectionInfo();
-      }
-    };
-    return el;
-  }
+  function nodeLink(label, ent) { return GraphNodeLink.makeLink(label, ent); }      // shared: public/lib/node-link.js
   function link(label, href) {
     var el = document.createElement('a');
     el.textContent = label; el.href = href; el.target = '_blank'; el.rel = 'noopener noreferrer';
     el.style.cssText = 'color:#7ab0ff;text-decoration:underline';
     return el;
   }
+  // [Europe PMC](https://europepmc.org/article/MED/123456) - the only markdown link form accepted here, and only to Europe PMC article pages
+  var EPMC_LINK = /\[([^\]\n]{1,40})\]\((https:\/\/(?:europepmc\.org\/article\/(?:MED|PMC)\/[A-Za-z0-9]{1,12}|www\.sciencedirect\.com\/science\/article\/pii\/[A-Za-z0-9]{8,30}))\)/g;
   function plain(parent, s) {
+    var at = 0, k;
+    EPMC_LINK.lastIndex = 0;
+    while ((k = EPMC_LINK.exec(s)) !== null) {
+      if (k.index > at) plain0(parent, s.slice(at, k.index));
+      parent.appendChild(link(k[1], k[2]));
+      at = k.index + k[0].length;
+    }
+    if (at < s.length) plain0(parent, s.slice(at));
+  }
+  function plain0(parent, s) {
     var last = 0, m;
     ID_RE.lastIndex = 0;
     while ((m = ID_RE.exec(s)) !== null) {
@@ -649,7 +645,9 @@ function _agentAppendLinked(container, text) {
   var s = String(text == null ? '' : text), last = 0, b, BOLD = /\*\*([^*\n]+)\*\*/g;
   while ((b = BOLD.exec(s)) !== null) {
     if (b.index > last) plain(container, s.slice(last, b.index));
-    var st = document.createElement('strong'); plain(st, b[1]); container.appendChild(st);
+    var st = document.createElement('strong'); plain(st, b[1]);
+    if (/^Database reference sentence from this article/i.test(b[1])) st.style.color = '#f0c674';      // a calm amber: the sentence of the relation's own database reference stands out without alarming
+    container.appendChild(st);
     last = b.index + b[0].length;
   }
   if (last < s.length) plain(container, s.slice(last));
@@ -727,15 +725,7 @@ function _agentAppendMessage(role, content, cypher, results) {
 // them on the graph.
 function _renderSummarizeReply(text, container) {
   // Collect node names from current graph for entity linking
-  var nodeNames = [];  // [{label, id}]
-  if (cy && typeof cy.nodes === 'function') {
-    cy.nodes().not('[?isClone]').forEach(function(n) {
-      var lbl = n.data('label') || n.data('Name') || n.data('name') || '';
-      if (lbl.length > 2) nodeNames.push({ label: lbl, id: n.id() });
-    });
-    // Sort longest first so longer names match before substrings
-    nodeNames.sort(function(a, b) { return b.label.length - a.label.length; });
-  }
+  var nodeNames = GraphNodeLink.collect(cy);  // [{label, id, urn}], shared: public/lib/node-link.js
 
   // Normalise LLM citation tokens so PMID_RE / DOI_RE can match them cleanly.
   //   Pass 0:   strip LLM-generated malformed citation wrappers
@@ -915,45 +905,13 @@ function _renderSummarizeReply(text, container) {
         // Find the canonical (singular) label stored in nodeNames for this node id.
         // We store the canonical label (not the matched plural) so the fallback
         // label-search in the click handler compares against the actual node label.
-        var canonLabel = matched;
+        var canonLabel = matched, canonUrn = '';
         if (nodeId) {
           for (var _cni = 0; _cni < nodeNames.length; _cni++) {
-            if (nodeNames[_cni].id === nodeId) { canonLabel = nodeNames[_cni].label; break; }
+            if (nodeNames[_cni].id === nodeId) { canonLabel = nodeNames[_cni].label; canonUrn = nodeNames[_cni].urn || ''; break; }
           }
         }
-        var span = document.createElement('span');
-        span.textContent = matched;
-        span.title = 'Click to select "' + matched + '" on graph';
-        span.style.cssText = 'color:#a8e6a8;border-bottom:1px dotted #6ab88a;cursor:pointer;font-weight:500';
-        span.dataset.nodeId = nodeId || '';
-        span.dataset.nodeLabel = canonLabel;
-        span.onclick = function(e) {
-          e.stopPropagation();
-          var nid  = this.dataset.nodeId;
-          var nlbl = (this.dataset.nodeLabel || '').toLowerCase();
-          if (!cy || typeof cy.nodes !== 'function') return;
-          cy.elements().unselect();
-          var targets;
-          // Strategy 1: direct id lookup (fastest)
-          if (nid) targets = cy.$id(nid);
-          // Strategy 2: label match (handles clones whose original is not in nodeNames)
-          if (!targets || !targets.length) {
-            targets = cy.nodes().filter(function(n) {
-              return (n.data('label') || n.data('Name') || n.data('name') || '').toLowerCase() === nlbl;
-            });
-          }
-          // Strategy 3: if strategy 1 found a node, also select all clones sharing its URN
-          if (targets && targets.length) {
-            var urn = targets.first().data('URN');
-            if (urn) {
-              targets = cy.nodes().filter(function(n) {
-                return String(n.data('URN') || '') === String(urn);
-              });
-            }
-            targets.select();
-            if (typeof updateSelectionInfo === 'function') updateSelectionInfo();
-          }
-        };
+        var span = GraphNodeLink.makeLink(matched, { id: nodeId || '', urn: canonUrn, label: canonLabel });
         parentEl.appendChild(span);
       }
       lastIndex = m.index + matched.length;
@@ -1359,21 +1317,40 @@ async function _agentNodeNames(cyNode) {
 // PMIDs / DOIs of the references that support the relation: the articles it came from
 async function _agentEdgeRefs(cyEdge) {
   var relId = cyEdge.data('relId'), relIds = cyEdge.data('relIds') || (relId ? [relId] : []);
-  var rows = (relId && typeof refsCache !== 'undefined' && refsCache[relId]) || null;
-  if (!rows || !rows.length) {
-    try { if (relIds.length) rows = await api('/api/references', { relationIds: relIds, sources: window._activeSourceFilter || undefined }); } catch (e) { rows = null; }
-  }
+  // The references come from Postgres: there every reference has its own single Source and its sentence (msrc). The cache of the browser may hold the references
+  // that are stored with the relation in Neo4j, which have neither, so it is only the fallback.
+  var rows = null;
+  try { if (relIds.length) rows = await api('/api/references', { relationIds: relIds, sources: window._activeSourceFilter || undefined }); } catch (e) { rows = null; }
+  if (!rows || !rows.length) rows = (relId && typeof refsCache !== 'undefined' && refsCache[relId]) || null;
   if (!rows || !rows.length) {
     var raw = (graphData && graphData.edges || []).find(function(ge) { return ge.id === cyEdge.id(); });
     rows = raw && raw.properties && Array.isArray(raw.properties.references) ? raw.properties.references : [];
   }
+  // ClinVar relations carry placeholder references: the same general articles (ClinVar archive, Sherloc, ACMG-AMP ...) are attached to every variant. They are
+  // recognised by their PMIDs and are not sent. ClinVar references with any other PMID are real citations of the variant and go to the analysis as usual.
+  var PLACEHOLDER_PMIDS = { '26582918': 1, '28492532': 1, '25326637': 1, '25741868': 1 };
+  rows = (rows || []).filter(function(r) {
+    return !(/clinvar|dbsnp/i.test(String(r.source || '')) && PLACEHOLDER_PMIDS[String(r.pmid || r.PMID || '').trim()]);
+  });
+  // newest first (publication year, then the higher PMID): the agent service looks up only the first references and takes the most recent ones of them
+  var yr = function(r) { var y = parseInt(r.pubyear != null ? r.pubyear : (r.pubYear != null ? r.pubYear : r.year), 10); return isNaN(y) ? 0 : y; };
+  var pm = function(r) { var p = parseInt(r.pmid || r.PMID, 10); return isNaN(p) ? 0 : p; };
+  rows = (rows || []).slice().sort(function(a, b) { return (yr(b) - yr(a)) || (pm(b) - pm(a)); });
   var seen = {}, out = [];
-  (rows || []).forEach(function(r) {
+  rows.forEach(function(r) {
     var pmid = String(r.pmid || r.PMID || '').trim(), doi = String(r.doi || r.DOI || '').trim();
     var k = pmid || doi;
-    if (!k || seen[k]) return;
-    seen[k] = 1;
-    out.push({ pmid: pmid, doi: doi });
+    if (!k) return;
+    var rsrc = String(r.source || '').trim();                       // the reference's own Source in Postgres (one value)
+    // only the sentences of Medscan and Curated references are of use: the ClinVar and dbSNP ones are the same boilerplate for every variant
+    var sentOK = !/^\s*(Record from (ClinVar|dbSNP)\b|ClinVar: public archive of interpretations)/i.test(String(r.msrc || ''));        // the three default ClinVar sentences are the same for every variant
+    var sent = (sentOK && out.length < 120 && (/medscan|curated/i.test(rsrc) && !/clinvar|dbsnp/i.test(rsrc))) ? String(r.msrc || '').trim().slice(0, 1500) : '';       // only the newest 120 references travel with their sentence          // the sentence of the reference in the database (NLP markup; the agent service removes it)
+    if (seen[k]) {                                                    // another reference to the same article: its sentence too (at most 3)
+      if (sent && seen[k].msrc.length < 3 && seen[k].msrc.indexOf(sent) < 0) seen[k].msrc.push(sent);
+      return;
+    }
+    seen[k] = { pmid: pmid, doi: doi, msrc: sent ? [sent] : [] };
+    out.push(seen[k]);
   });
   return out;
 }
@@ -1429,10 +1406,10 @@ async function _summarizeRelationLiterature(kind) {
   if (thinking) thinking.style.display = 'inline';
   try {
     var refs = await _agentEdgeRefs(e);
-    var r = await api(kind === 'methods' ? '/api/agent/relation-methods' : '/api/agent/relation-articles', { source: sn, target: tn, source_extra: sx, target_extra: tx, reltype: relType, effect: effect, count: 10, refs: refs, llm: {} });
+    var r = await api(kind === 'methods' ? '/api/agent/relation-methods' : '/api/agent/relation-articles', { source: sn, target: tn, source_extra: sx, target_extra: tx, clinvar: _isClinVarRelation(e), reltype: relType, effect: effect, count: 10, refs: refs, llm: {} });
     var reply = r.reply || '(no reply)';
     _agentChatHistory.push({ role: 'assistant', content: reply });
-    _agentLinkTerms = _agentLinkTermsOf(sn, s.id()).concat(_agentLinkTermsOf(tn, t.id()));
+    _agentLinkTerms = _agentLinkTermsOf(sn, s.id(), s.data('URN')).concat(_agentLinkTermsOf(tn, t.id(), t.data('URN')));
     try { _agentAppendMessage('assistant', reply); } finally { _agentLinkTerms = []; }
   } catch (err) {
     _agentAppendMessage('assistant', 'Could not summarize the ' + (kind === 'methods' ? 'methods' : 'articles') + ': ' + (err.message || err));
