@@ -1,7 +1,7 @@
 {
   "name": "graph-explorer",
   "version": "4.0.0",
-  "description": "Web app for exploring, visualizing, and curating Neo4j biological knowledge graphs with PostgreSQL literature references, RNEF import, a Database menu with Cypher/SQL editors, SQL2Cypher and Cypher2SQL, admin maintenance tools (Import RNEF, Curate, Update relations with Bibliometric credibility, Node citation count, Relation Citation enrichment with distribution plots, Relation confidence, Reload schema, Statistics), and an integrated LLM chat agent that can query, visualize, build graphs from text (Text2graph) and, with confirmation, write back to the graph.",
+  "description": "Web app for exploring, visualizing, and curating Neo4j biological knowledge graphs with PostgreSQL literature references, RNEF import, a Database menu with Cypher/SQL editors, SQL2Cypher and Cypher2SQL, admin maintenance tools (Import RNEF, Curate, Update relations with Bibliometric credibility, Node citation count, Relation Citation enrichment with distribution plots, Relation confidence, Reload schema, Statistics), literature summaries of relations from Europe PMC, NCBI PubMed/PMC and ScienceDirect (ClinVar variants are searched in the full text, tables and PDFs of the articles), and an integrated LLM chat agent that can query, visualize and build graphs from text (Text2graph); the agent never writes to the graph without your confirmation.",
   "main": "server.js",
   "keywords": [
     "neo4j",
@@ -20,7 +20,12 @@
     "cypher2sql",
     "citation-enrichment",
     "text2graph",
-    "bibliometrics"
+    "bibliometrics",
+    "clinvar",
+    "europe-pmc",
+    "sciencedirect",
+    "hgvs",
+    "literature-mining"
   ],
   "license": "UNLICENSED",
   "repository": {
@@ -30,7 +35,7 @@
   "scripts": {
     "start": "node server.js",
     "audit": "npm audit --omit=dev",
-    "check:syntax": "node --check server.js && node --check public/app.js && node --check public/agentic_ai_block.js && node --check public/lib/graph-format.js && node --check public/lib/relation-id.js && node --check public/lib/rc-plot.js && node --check github-upload.js && node --check github-download.js",
+    "check:syntax": "node --check server.js && node --check public/app.js && node --check public/agentic_ai_block.js && node --check public/lib/graph-format.js && node --check public/lib/relation-id.js && node --check public/lib/rc-plot.js && node --check public/lib/node-link.js && node --check github-upload.js && node --check github-download.js",
     "release:dry-run": "node github-upload.js --dry-run",
     "release:upload": "node github-upload.js",
     "release:download": "node github-download.js"
