@@ -127,7 +127,7 @@ def fetch_article(kind: str, ident: str) -> Optional[Dict[str, Any]]:
     return rows[0]
 
 
-_GENERIC_WORDS = {"syndrome", "disease", "disorder", "condition", "and", "of", "the", "type", "form", "with", "in"}
+_GENERIC_WORDS = {"syndrome", "disease", "disorder", "condition", "and", "of", "the", "type", "form", "with", "in", "susceptibility", "to", "from", "like"}
 _SPELLING = {"tumour": "tumor", "oedema": "edema", "anaemia": "anemia", "haemorrhage": "hemorrhage", "leukaemia": "leukemia", "foetal": "fetal"}
 
 
@@ -141,7 +141,7 @@ def _canon_token(t: str) -> str:
 
 
 _GENERIC_SINGLES = {"hereditary", "familial", "inherited", "genetic", "cancer", "cancers", "tumor", "tumour", "tumors", "tumours", "neoplasm", "neoplasms",
-                    "disease", "diseases", "syndrome", "syndromes", "disorder", "disorders", "condition", "conditions", "mutation", "variant", "protein", "gene"}
+                    "disease", "diseases", "syndrome", "syndromes", "disorder", "disorders", "condition", "conditions", "mutation", "variant", "protein", "gene", "susceptibility"}
 VARIANT_WORDS = ["variant", "mutation", "polymorphism", "SNP", "germline","allele", "alteration", "aberration", "rearrangement", "divergence", "recombination", "genetic", "aneuploidy", "polyploidy"]
 
 
@@ -223,10 +223,85 @@ def variant_own_group(names: List[str], with_gene: bool = True, cap: int = 10, m
     return "(" + " OR ".join(parts[:max_parts]) + ")" if parts else ""
 
 
+def variant_forms(names: List[str], cap: int = 24) -> List[str]:
+    """OR-group of every form in which a variant is named, to be searched in the whole text with no gene condition:
+    rs2141285787, c.4106A>G, p.Gln1369Arg, p.Q1369R, 4106A>G, Gln1369Arg, Q1369R. A name that is no HGVS code is added as smart_terms makes it. '' when there is nothing"""
+    forms: List[str] = []
+    def add(t: str) -> None:
+        t = str(t or "").strip()
+        if t and t.lower() not in [x.lower() for x in forms]:
+            forms.append(t)
+    for n in names or []:
+        if re.fullmatch(r"rs\d{3,}", str(n).strip(), re.I):
+            add(str(n).strip())
+    for n in names or []:
+        h = hgvs_parts(n)
+        if not h:
+            continue
+        add(h["cdna"])
+        for p in h["prot"]:
+            if p.startswith("p."):
+                add(p)
+        add(h["cdna"][2:])                                  # 4106A>G: papers often write the change without "c."
+        for p in h["prot"]:
+            if not p.startswith("p."):
+                add(p)
+    for o in smart_terms([n for n in (names or []) if hgvs_parts(n) is None and not re.fullmatch(r"rs\d{3,}", str(n).strip(), re.I)], 3):
+        add(o)
+    return forms[:cap]
+
+
+def variant_forms_group(names: List[str], cap: int = 24) -> str:
+    forms = variant_forms(names, cap)
+    return "(" + " OR ".join('"' + f + '"' for f in forms) + ")" if forms else ""
+
+
+def variant_stages(source: List[str], target: List[str], source_extra: Optional[List[str]], target_extra: Optional[List[str]]) -> Optional[Dict[str, Any]]:
+    """The term lists for the three stages of a search for a relation with a GeneticVariant (None when the relation has none). The stages are run one after the
+    other, each only when the ones before found nothing:
+      1. any form of the variant name AND the other entity (disease);
+      2. any form of the variant name AND the protein the variant changes (names and aliases);
+      3. the protein (names and aliases) AND a general genetics word AND the other entity.
+    {"forms": [...], "protein": [...], "other": [...]}: the term lists every search engine writes in its own syntax."""
+    if bool(source_extra) == bool(target_extra):
+        return None
+    v_own, v_extra, other = (source, source_extra, target) if source_extra else (target, target_extra, source)
+    return {"forms": variant_forms(v_own), "protein": smart_terms(v_extra or [], 10), "other": prune_terms(smart_terms(other, 10))}
+
+
+def prune_terms(terms: List[str]) -> List[str]:
+    """Shorter OR-group with the same hits: a phrase that contains another phrase of the group ("bulbar motor neuron" next to "motor neuron",
+    "guam amyotrophic lateral sclerosis" next to "amyotrophic lateral sclerosis") is dropped, because the shorter phrase finds it too; and so is a
+    lower-case single word that is only a piece of a phrase that stays ("Sclerosis", "Amyotrophic" next to "amyotrophic lateral sclerosis").
+    Abbreviations (ALS, DBA) and single words that belong to no kept phrase (bulbar) stay."""
+    def toks(t: str) -> List[str]:
+        return re.findall(r"[a-z0-9']+", t.lower())
+    uniq: List[str] = []
+    for t in terms or []:
+        if t and t.lower() not in [u.lower() for u in uniq]:
+            uniq.append(t)
+    multi = [t for t in uniq if len(toks(t)) > 1]
+    def inside(small: List[str], big: List[str]) -> bool:
+        return len(small) < len(big) and any(big[i:i + len(small)] == small for i in range(len(big) - len(small) + 1))
+    kept_multi = [t for t in multi if not any(q is not t and inside(toks(q), toks(t)) for q in multi)]
+    pieces = {w for t in kept_multi for w in toks(t)}
+    out: List[str] = []
+    for t in uniq:
+        if t in multi:
+            if t in kept_multi:
+                out.append(t)
+        elif t == t.upper() or t.lower() not in pieces:
+            out.append(t)
+    return out
+
+
 def _is_noise_term(n: str) -> bool:
     """a term that would match far too much (a bare generic word) or that is a database id, not a name (GNB:1848244)"""
-    if " " not in n and n.lower() in _GENERIC_SINGLES:
+    if " " not in n and (n.lower() in _GENERIC_SINGLES or n.lower() in _GENERIC_WORDS):
         return True
+    toks = re.findall(r"[a-z0-9']+", n.lower())
+    if " " in n and toks and all(t in _GENERIC_WORDS for t in toks):
+        return True                                   # "susceptibility to", "disease type": nothing that names anything (it matched unrelated articles that held a variant name)
     return bool(re.match(r"^[A-Za-z]+:\d+$", n) or re.match(r"^N[MPCGR]_\d+", n))   # database ids and RefSeq/HGVS names never occur in an abstract as such
 
 
@@ -291,11 +366,35 @@ def _entity_group(own: List[str], extra: Optional[List[str]]) -> str:
     return f"({g} OR ({ex} AND {words}))" if g else f"({ex} AND {words})"
 
 
+NCBI_QUERY_RAN: Dict[str, int] = {}      # {"n": number of the query that found the articles} of the last NCBI search, for the note under the heading
+
+
+def pubmed_queries(source: List[str], target: List[str], source_extra: Optional[List[str]], target_extra: Optional[List[str]]) -> List[str]:
+    """PubMed queries (title/abstract) for the two entities: for a relation with a variant two stages (see variant_stages), else one"""
+    st = variant_stages(source, target, source_extra, target_extra)
+    if st:
+        q = lambda terms: "(" + " OR ".join(f'"{t}"[Title/Abstract]' for t in terms) + ")"
+        out = []
+        if st["forms"] and st["other"]:
+            out.append(f"({q(st['forms'])} AND {q(st['other'])})")
+        if st["forms"] and st["protein"]:
+            out.append(f"({q(st['forms'])} AND {q(st['protein'])})")
+        if st["protein"] and st["other"]:
+            words = "(" + " OR ".join(f"{w}[Title/Abstract]" for w in VARIANT_WORDS) + ")"
+            out.append(f"({q(st['protein'])} AND {words} AND {q(st['other'])})")
+        return out
+    a, b = _entity_group(source, source_extra), _entity_group(target, target_extra)
+    return [f"{a} AND {b}"] if a and b else []
+
+
 def search_articles(source: List[str], target: List[str], refs: Optional[List[Dict[str, Any]]], page_size: int,
-                    full_text_only: bool = False, source_extra: Optional[List[str]] = None, target_extra: Optional[List[str]] = None) -> List[Dict[str, Any]]:
+                    full_text_only: bool = False, source_extra: Optional[List[str]] = None, target_extra: Optional[List[str]] = None,
+                    phase: Optional[int] = None) -> List[Dict[str, Any]]:
     """The most recent articles about the relation, newest first (the same two steps as the Europe PMC search):
     1. the references of the relation in the graph; 2. articles that mention both entities in the title or abstract.
-    full_text_only: only articles that are in PMC"""
+    full_text_only: only articles that are in PMC
+    phase: 1, 2, 3 = run only that stage of the sequential queries of a variant relation (see variant_stages) and, in phase 1, look up the references;
+    None = the references and all the stages one after the other"""
     out: List[Dict[str, Any]] = []
     seen = set()
     def add(rows):
@@ -315,6 +414,8 @@ def search_articles(source: List[str], target: List[str], refs: Optional[List[Di
             pmids.append(p)
         elif d and re.match(r"^10\.\d{4,9}/\S+$", d):
             dois.append(d)
+    if phase not in (None, 1):
+        pmids, dois = [], []                     # the references are looked up in the first phase only
     if dois:   # one search for all DOIs
         term = " OR ".join(f'"{d.replace(chr(34), "")}"[AID]' for d in dois[:40])
         r = json.loads(_get(_EUTILS + "esearch.fcgi?db=pubmed&retmode=json&retmax=100&" + _COMMON + "&term=" + urllib.parse.quote(term)))
@@ -327,14 +428,19 @@ def search_articles(source: List[str], target: List[str], refs: Optional[List[Di
     out.sort(key=lambda x: str(x.get("firstPublicationDate") or x.get("pubYear") or ""), reverse=True)
     out.sort(key=lambda x: 0 if x.get("_ref") else 1)
     out = out[:page_size]
+    NCBI_QUERY_RAN.clear()
     if len(out) < page_size:
-        a, b = _entity_group(source, source_extra), _entity_group(target, target_extra)
-        if a and b:
-            term = f"{a} AND {b} AND hasabstract" + (" AND pubmed pmc[sb]" if full_text_only else "")
+        terms = pubmed_queries(source, target, source_extra, target_extra)
+        for n, t in enumerate(terms, 1):                 # a variant relation: the queries one after the other, the next only when the one before finds nothing
+            if phase is not None and n != phase:
+                continue                                 # the caller runs the stages phase by phase
+            term = f"{t} AND hasabstract" + (" AND pubmed pmc[sb]" if full_text_only else "")
             r = json.loads(_get(_EUTILS + "esearch.fcgi?db=pubmed&retmode=json&sort=pub_date&retmax=%d&%s&term=%s"
                                 % (page_size, _COMMON, urllib.parse.quote(term))))
             ids = [i for i in r.get("esearchresult", {}).get("idlist", []) if i not in seen]
             if ids:
                 add(_fetch_pubmed(ids))
-            out = out[:page_size]
+                NCBI_QUERY_RAN["n"] = n
+                break
+        out = out[:page_size]
     return out
