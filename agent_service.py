@@ -1742,6 +1742,27 @@ def _epmc_get(url: str, timeout: int = 25) -> bytes:
         raise
 
 
+def _pmc_xml(pmcid: str) -> bytes:
+    """full-text JATS of a PMC article: NCBI first (fast, about 0.3 s), then Europe PMC (often 30-60 s). A slow full-text download
+    never marks Europe PMC as down, so the searches that follow are not affected"""
+    import urllib.request
+    if not re.fullmatch(r"PMC\d{4,9}", str(pmcid or "")):
+        raise ValueError("not a PMC id")            # only a validated id is put into a URL
+    try:
+        data = ncbi_articles.fetch_full_text_xml(pmcid)
+        if data and b"<body" in data:
+            return data
+        if data and b"<article" in data:           # NCBI knows the article but has no XML body (the publisher does not allow it): Europe PMC has none either
+            raise ValueError("no full-text XML for this article")
+    except ValueError:
+        raise
+    except Exception as exc:
+        log.warning("[articles] NCBI full text of %s: %s", pmcid, type(exc).__name__)
+    req = urllib.request.Request(f"https://www.ebi.ac.uk/europepmc/webservices/rest/{pmcid}/fullTextXML", headers={"User-Agent": "GraphExplorer"})
+    with urllib.request.urlopen(req, timeout=90) as r:
+        return r.read()
+
+
 def _jats_to_text(xml_bytes: bytes) -> str:
     """text of a JATS full-text article: section titles and paragraphs of the body"""
     try:
@@ -1809,7 +1830,7 @@ def fetch_article(kind: str, ident: str) -> Dict[str, Any]:
         for src in (("ncbi",) if a.get("_src") else ("epmc", "ncbi")):
             try:
                 if src == "epmc":
-                    text = _jats_to_text(_epmc_get(f"https://www.ebi.ac.uk/europepmc/webservices/rest/{pmcid}/fullTextXML", 40))
+                    text = _jats_to_text(_pmc_xml(pmcid))
                 else:
                     text = _jats_to_text(ncbi_articles.fetch_full_text_xml(pmcid))
                 info["full_text"] = bool(text.strip())
@@ -1817,7 +1838,7 @@ def fetch_article(kind: str, ident: str) -> Dict[str, Any]:
                     break
             except Exception as exc:
                 log.warning("[article] full text of %s from %s failed: %s", pmcid, src, type(exc).__name__)
-    abstract = " ".join(_html.unescape(re.sub(r"<[^>]+>", " ", a.get("abstractText", "") or "")).split())
+    abstract = _clean_text(a.get("abstractText", ""))
     if abstract:
         text = "ABSTRACT: " + abstract + ("\n\nFULL TEXT:\n" + text if info["full_text"] else "")
     info["text"] = text[:_ART_MAX_CHARS]
@@ -1870,6 +1891,20 @@ class RelationArticlesRequest(BaseModel):
     target_extra: Optional[List[str]] = None
     sd_inst_token: Optional[str] = None   # the user's Elsevier institutional token (X-ELS-Insttoken): full text of subscribed articles too
     sd_api_key: Optional[str] = None   # the user's Elsevier API key (Settings -> Elsevier -> ScienceDirect), added by the Node proxy
+    clinvar:  Optional[bool] = False   # the relation's Source is ClinVar: only then are the variant-specific searches (names of the variant and its protein, three phases) used
+
+
+_FORMAT_TAG = re.compile(r"</?(?:sup|sub|i|b|u|em|strong|span|p|br|italic|bold|underline|sc|small|big|tt|font|mml:[a-z]+|math)\b[^>]*>", re.I)
+
+
+def _clean_text(t) -> str:
+    """text of a title or an abstract as plain text: HTML entities decoded (&gt; &amp; &lt;sup&gt; ...) and the formatting tags (<sup>, <sub>, <i>, ...) removed,
+    also when the tags themselves come escaped (CD34&lt;sup&gt;+&lt;/sup&gt; -> CD34+); a real "<" or ">" in the text (p<0.05) stays"""
+    t = str(t or "")
+    for _ in range(2):                      # twice: some sources escape the entities once more
+        t = _html.unescape(t)
+    t = _FORMAT_TAG.sub("", t)
+    return " ".join(t.split())
 
 
 def _epmc_phrase_group(names: List[str], field: str = "TITLE_ABS:") -> str:
@@ -1885,6 +1920,39 @@ def _epmc_entity_group(own: List[str], extra: Optional[List[str]], field: str = 
         return g
     words = "(" + " OR ".join(f'{field}{w}' for w in ncbi_articles.VARIANT_WORDS) + ")"
     return f"({g} OR ({ex} AND {words}))" if g else f"({ex} AND {words})"
+
+
+def _epmc_variant_queries(req) -> list:
+    """For a relation with a GeneticVariant (ClinVar) the queries, to be run one after the other: the second only when the first finds nothing.
+    1. any form of the variant name (rsID, c.4106A>G, p.Gln1369Arg, p.Q1369R, 4106A>G, ...) in the whole text, AND the other entity (names pruned:
+       no phrase that a shorter phrase of the group already finds), no condition on the gene;
+    2. any form of the variant name AND the protein the variant changes (names, aliases), in the whole text;
+    3. the protein AND a general genetics word AND the other entity, in title or abstract.
+    [] when the relation has no variant side (or one of the two groups is empty)."""
+    se, te = getattr(req, "source_extra", None), getattr(req, "target_extra", None)
+    if bool(se) == bool(te):
+        return []
+    v_own, v_extra, other = (req.source, se, req.target) if se else (req.target, te, req.source)
+    st = ncbi_articles.variant_stages(req.source, req.target, se, te)
+    other_terms = st["other"]
+    grp = lambda field: "(" + " OR ".join(f'{field}"{n}"' for n in other_terms) + ")" if other_terms else ""
+    own = "(" + " OR ".join('"' + f + '"' for f in st["forms"]) + ")" if st["forms"] else ""
+    queries = []
+    if own and grp(""):
+        queries.append(f"({own} AND {grp('')})")
+    ex_terms = st["protein"]
+    if own and ex_terms:
+        queries.append(f"({own} AND (" + " OR ".join(f'"{n}"' for n in ex_terms) + "))")
+    if ex_terms and grp("TITLE_ABS:"):
+        ex = "(" + " OR ".join(f'TITLE_ABS:"{n}"' for n in ex_terms) + ")"
+        words = "(" + " OR ".join(f"TITLE_ABS:{w}" for w in ncbi_articles.VARIANT_WORDS) + ")"
+        queries.append(f"({ex} AND {words} AND {grp('TITLE_ABS:')})")
+    return queries
+
+
+_REFS_ONLY: Dict[int, int] = {}          # id(req) -> number of supporting references: the articles are the most recent of them, no search was run
+_EPMC_HITS: Dict[tuple, int] = {}          # (id(req), phase) -> number of articles the Europe PMC query matched (all of them, not only the page that is listed)
+_EPMC_QUERY_RAN: Dict[int, int] = {}      # id(req) -> number (1, 2) of the variant query that found the articles, for the note under the heading
 
 
 def _epmc_pair_query(req) -> str:
@@ -1908,20 +1976,231 @@ def _epmc_pair_query(req) -> str:
     return f"{a} AND {b}" if a and b else ""
 
 
-def _variant_sentences(text: str, vm: Dict[str, List[str]], limit: int = 3) -> str:
-    """the sentences of a text that name the variant: an rsID, or a piece of its HGVS name (c.736A>G, p.Ile246Val) when the text also names the gene"""
-    text = _html.unescape(text or "")
+_PDF_MAX_BYTES = 30 * 1024 * 1024
+_PDF_MAX_PAGES = 300
+
+
+def _pdf_url_ok(url: str) -> bool:
+    """an open-access PDF address from a search record: https only, and a host that resolves to public addresses only (no local network)"""
+    import urllib.parse, socket, ipaddress
+    pu = urllib.parse.urlsplit(url or "")
+    if pu.scheme != "https" or not pu.hostname:
+        return False
+    try:
+        for info in socket.getaddrinfo(pu.hostname, pu.port or 443, proto=socket.IPPROTO_TCP):
+            ip = ipaddress.ip_address(info[4][0])
+            if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
+                return False
+    except Exception:
+        return False
+    return True
+
+
+_COMMON_WORDS = re.compile(r"\b(the|and|of|in|with|was|were|that|for|from|this|by|to)\b", re.I)
+
+
+def _unshift_pdf_page(t: str) -> str:
+    """Some PDFs (the Journal of Physiological Sciences abstract books) carry fonts whose character codes are the real ones minus 31: 'Contribution' is extracted as
+    '$POUSJCVUJPO'. When shifting the codes back makes the page read as English and the page as extracted does not, the shifted text is used."""
+    if len(t) < 40:
+        return t
+    fixed = "".join(c if (c in " \n" or ord(c) > 0x60 or ord(c) < 1) else chr(ord(c) + 31) for c in t)
+    return fixed if len(_COMMON_WORDS.findall(fixed)) > 2 * len(_COMMON_WORDS.findall(t)) + 2 else t
+
+
+def _pdf_to_text(data: bytes) -> str:
+    """text of a PDF, one line per paragraph: lines are joined, words hyphenated at a line end are rejoined. Never sent to the LLM; only searched for the variant."""
+    import io
+    from pypdf import PdfReader
+    if not data.startswith(b"%PDF"):
+        raise ValueError("not a PDF")
+    reader = PdfReader(io.BytesIO(data))
+    pages = []
+    for pg in reader.pages[:_PDF_MAX_PAGES]:
+        t = _unshift_pdf_page(pg.extract_text() or "")
+        t = re.sub(r"-\n(?=[a-z])", "", t)
+        pages.append(re.sub(r"(?<!\n)\n(?!\n)", " ", t))
+    return "\n".join(pages)
+
+
+def _pdf_download(url: str) -> bytes:
+    import urllib.request, urllib.error
+    class _Safe(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            if not _pdf_url_ok(newurl):
+                raise urllib.error.URLError("redirect to an address that is not allowed")
+            return super().redirect_request(req, fp, code, msg, headers, newurl)
+    if not _pdf_url_ok(url):
+        raise ValueError("PDF address not allowed")
+    req = urllib.request.Request(url, headers={"User-Agent": "GraphExplorer", "Accept": "application/pdf"})
+    with urllib.request.build_opener(_Safe).open(req, timeout=60) as r:
+        data = r.read(_PDF_MAX_BYTES + 1)
+    if len(data) > _PDF_MAX_BYTES:
+        raise ValueError("PDF too large")
+    return data
+
+
+def _epmc_pdf_bytes(pmcid: str) -> bytes:
+    """The PDF of a PMC article from Europe PMC, the way its own page gets it: the file list of the article (api/fulltextRepo?type=METADATA), then a signed
+    link for the PDF (api/pdfSignedUrl, valid for a short time) and the download from that link. Europe PMC's public API calls only."""
+    import urllib.request, urllib.parse
+    if not re.fullmatch(r"PMC\d{4,9}", pmcid or ""):
+        raise ValueError("not a PMC id")
+    base = "https://europepmc.org"
+    hdr = {"User-Agent": "GraphExplorer"}
+    with urllib.request.urlopen(urllib.request.Request(f"{base}/api/fulltextRepo?pmcId={pmcid}&type=METADATA", headers=hdr), timeout=30) as r:
+        meta = json.loads(r.read(2_000_000))
+    pdfs = [f for f in (meta.get("files") or []) if str(f.get("type", "")).lower() == "pdf" and re.fullmatch(r"[A-Za-z0-9._-]{1,150}\.pdf", str(f.get("filename", "")))]
+    if not pdfs:
+        raise ValueError("no PDF in the article's file list")
+    body = json.dumps({"pmcId": pmcid, "fileName": pdfs[0]["filename"], "mimeType": "application/pdf", "type": "FILE", "version": int(float(meta.get("version") or 1)),
+                       "pmc_domain": str(meta.get("domain") or ""), "pmc_pageType": "pdf"}).encode()
+    req = urllib.request.Request(f"{base}/api/pdfSignedUrl", data=body, method="POST", headers={**hdr, "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        link = str(json.loads(r.read(100_000)).get("url") or "")
+    if not link.startswith("/api/fulltextRepo?"):
+        raise ValueError("unexpected signed link")
+    return _pdf_download(base + link)
+
+
+def _article_pdf_text(x: dict, sd_key: str) -> str:
+    """full text from a PDF when no XML is available: the free PDF addresses of the Europe PMC record, then (Elsevier DOI, key) the ScienceDirect PDF.
+    A site that answers with a web page (a browser check) instead of a PDF is not worked around: '' is returned"""
+    urls = []
+    for u in ((x.get("fullTextUrlList") or {}).get("fullTextUrl") or []):
+        if str(u.get("documentStyle", "")).lower() == "pdf" and str(u.get("availabilityCode", "")).upper() in ("F", "OA"):
+            urls.append(u.get("url", ""))
+    if re.fullmatch(r"PMC\d{4,9}", str(x.get("pmcid") or "")):
+        try:
+            return _pdf_to_text(_epmc_pdf_bytes(x["pmcid"]))
+        except Exception as exc:
+            log.info("[articles] Europe PMC PDF of %s: %s", x.get("pmcid"), type(exc).__name__)
+    for u in urls[:4]:
+        try:
+            return _pdf_to_text(_pdf_download(u))
+        except Exception as exc:
+            log.info("[articles] PDF %s: %s", re.sub(r"[?#].*", "", u)[:80], type(exc).__name__)
+    doi = str(x.get("doi") or "")
+    if sd_key and doi.startswith("10.1016/"):
+        try:
+            import urllib.parse
+            return _pdf_to_text(_sd_call("GET", "/content/article/doi/" + urllib.parse.quote(doi, safe="/"), sd_key, None, 60, "application/pdf"))
+        except Exception as exc:
+            log.info("[articles] ScienceDirect PDF: %s", type(exc).__name__)
+    return ""
+
+
+_NLP_ID = re.compile(r"ID\{[^=}]*=([^}]*)\}")
+_NLP_CONTEXT = re.compile(r"\s*CONTEXT\{[^}]*\}")
+_NLP_GLOSSARY = re.compile(r"\s*GLOSSARY\{(?:[^{}]|\{[^{}]*\})*\}")
+
+
+def _strip_nlp_markup(t) -> str:
+    """the sentence of a database reference (msrc) without its NLP markup, exactly as the Sentence column of the References view does it (stripNlpMarkup in app.js):
+    ID{12345,678=TNF alpha} -> TNF alpha; the CONTEXT{...} and GLOSSARY{...} markers are removed together with the space before them"""
+    t = _NLP_ID.sub(lambda m: m.group(1), str(t or ""))
+    t = _NLP_GLOSSARY.sub("", _NLP_CONTEXT.sub("", t))
+    return " ".join(_clean_text(t).split())
+
+
+_BOILERPLATE_SENTENCE = re.compile(r"^\s*(?:Record from (?:ClinVar|dbSNP)\b|ClinVar: public archive of interpretations)", re.I)    # "Record from ClinVar (NCBI) links several phenotypes to this Genetic Variant (SNV)." and the like: the same for every variant
+
+
+def _ref_sentences(req, x: dict, shown: Optional[set] = None) -> list:
+    """the sentences of the database references (Medscan, ClinVar...) of the relation that are references to the article x: [plain sentence, ...]"""
+    pmid, doi = str(x.get("pmid") or "").strip(), str(x.get("doi") or "").strip().lower()
+    out: list = []
+    for r in (req.refs or []):
+        if not isinstance(r, dict):
+            continue
+        if (pmid and str(r.get("pmid") or "").strip() == pmid) or (doi and str(r.get("doi") or "").strip().lower() == doi):
+            for m in (r.get("msrc") or []):
+                t = _strip_nlp_markup(m)
+                if not t or t in out or _BOILERPLATE_SENTENCE.match(t):
+                    continue
+                if shown is not None:
+                    key = re.sub(r"\W+", " ", t).strip().lower()
+                    if key in shown:                    # the same sentence was already shown for another article
+                        continue
+                    shown.add(key)
+                out.append(t[:800])
+    return out[:3]
+
+
+def _variant_patterns(text: str, vm: Dict[str, List[str]]) -> list:
+    """regular expressions of the variant's names: an rsID counts always, a piece of the HGVS name (c.736A>G, H939R) only when the text also names the gene"""
     pats = [re.compile(re.escape(t), re.I) for t in vm.get("strong", []) if t]
     if any(re.search(r"\b" + re.escape(g) + r"\b", text or "", re.I) for g in vm.get("genes", [])):
         pats += [re.compile(r"(?<![A-Za-z0-9])" + re.escape(t) + r"(?![A-Za-z0-9])", re.I) for t in vm.get("weak", []) if t]   # whole tokens: H939R is not part of H939RX
-    hits = []
-    if pats:
-        for sent in re.split(r"(?<=[.!?])\s+|\n+", text or ""):
-            if any(p.search(sent) for p in pats):
-                hits.append(sent.strip()[:400])
-            if len(hits) >= limit:
-                break
-    return " ".join(hits)
+    return pats
+
+
+def _jats_tables(xml_bytes: bytes) -> list:
+    """[(label + caption, header cells, [row cells...])] of the tables of a JATS article"""
+    try:
+        from defusedxml import ElementTree as ET
+    except ImportError:
+        import xml.etree.ElementTree as ET
+    out = []
+    try:
+        root = ET.fromstring(xml_bytes)
+    except Exception:
+        return out
+    cell = lambda c: " ".join("".join(c.itertext()).split())
+    for tw in root.iter():
+        if tw.tag.split("}")[-1] != "table-wrap":
+            continue
+        lab = tw.find("label")
+        cap = tw.find("caption")
+        title = " ".join(x for x in (cell(lab) if lab is not None else "", cell(cap) if cap is not None else "") if x)
+        head, rows = [], []
+        for tr in tw.iter():
+            if tr.tag.split("}")[-1] != "tr":
+                continue
+            cells = [cell(c) for c in tr if c.tag.split("}")[-1] in ("td", "th")]
+            if any(c.tag.split("}")[-1] == "th" for c in tr) and not head:
+                head = cells
+            elif any(cells):
+                rows.append(cells)
+        out.append((title, head, rows))
+    return out
+
+
+def _variant_table_rows(tables: list, vm: Dict[str, List[str]], gene_text: str) -> str:
+    """the table rows that name the variant, each with the table's label, legend and column headings"""
+    pats = _variant_patterns(gene_text, vm)
+    out = []
+    for title, head, rows in tables:
+        for r in rows:
+            row = _clean_text(" | ".join(r))
+            if any(p.search(row) for p in pats):
+                out.append("[" + _clean_text(title)[:700] + "]" + (" Columns: " + _clean_text(" | ".join(head)) + "." if head else "") + " Row: " + row[:600])
+    return "  ...  ".join(out[:4])
+
+
+def _variant_sentences(text: str, vm: Dict[str, List[str]], limit: int = 4) -> str:
+    """the passages of a text that name the variant (an rsID, or a piece of its HGVS name such as c.736A>G, p.Ile246Val when the text also names the gene):
+    each is the sentence that names it with the sentence before and the sentence after it, for context. Passages that touch are joined."""
+    paras = [_clean_text(x) for x in (text or "").split("\n")]       # cleaned paragraph by paragraph: _clean_text joins lines
+    text = "\n".join(paras)
+    pats = _variant_patterns(text, vm)
+    if not pats:
+        return ""
+    sents = []
+    for para in paras:
+        para = " ".join(para.split())              # a line break inside a word group (Q155 / K) is not a sentence break
+        if not para or para.startswith("## "):
+            continue
+        sents += [x.strip() for x in re.split(r"(?<=[.!?])\s+(?=[A-Z0-9(\[])", para) if x.strip()]
+    hit = [n for n, x in enumerate(sents) if any(p.search(x) for p in pats)]
+    runs: list = []
+    for n in hit:
+        lo, hi = max(0, n - 1), min(len(sents) - 1, n + 1)
+        if runs and lo <= runs[-1][1] + 1:
+            runs[-1][1] = hi
+        else:
+            runs.append([lo, hi])
+    return " ... ".join(" ".join(sents[lo:hi + 1])[:1500] for lo, hi in runs[:limit])
 
 
 snippets_unread: list = []      # numbers [n] of the articles whose full text could not be read
@@ -1937,21 +2216,29 @@ def _variant_snippets(arts: list, vm: Dict[str, List[str]], sd_key: str = "") ->
         its ScienceDirect full text (any Elsevier DOI, not only the articles ScienceDirect found); else its title and abstract only"""
         k, x = item
         text = ""
+        tables: list = []
         try:
             doi = str(x.get("doi") or "")
             if x.get("pmcid"):
                 try:
-                    text = _jats_to_text(_epmc_get(f"https://www.ebi.ac.uk/europepmc/webservices/rest/{x['pmcid']}/fullTextXML", 40))
+                    xml = _pmc_xml(x["pmcid"])
+                    text = _jats_to_text(xml)
+                    tables = _jats_tables(xml)
                 except Exception:               # not open access: the ScienceDirect route below may still read it
                     text = ""
             if not text and sd_key and doi and (x.get("_src") == "ScienceDirect" or doi.startswith("10.1016/")):
-                text = _sd_paragraphs(doi, sd_key)
+                text = _sd_paragraphs(doi, sd_key, tables)
+            if not text and x.get("_phase", 3) < 3 and not x.get("_ref"):
+                text = _article_pdf_text(x, sd_key)       # found by a mutation search but no XML: its PDF is searched the same way (never sent to the LLM)
         except Exception as exc:
             log.warning("[articles] full text of an article: %s", type(exc).__name__)
         examined[k] = bool(text)
-        return k, _variant_sentences(f"{x.get('title', '')}. {x.get('abstractText', '') or ''}\n{text}", vm)
+        body = f"{x.get('title', '')}. {x.get('abstractText', '') or ''}\n{text}"
+        sent = _variant_sentences(body, vm)
+        trow = _variant_table_rows(tables, vm, body) if tables else ""
+        return k, (sent + ("  ...  " if sent and trow else "") + trow)
     examined: dict = {}
-    with ThreadPoolExecutor(max_workers=5) as pool:
+    with ThreadPoolExecutor(max_workers=max(1, min(len(arts), 25))) as pool:   # every article is downloaded at the same time
         found = {k: t for k, t in pool.map(one, list(enumerate(arts))) if t}
     log.info("[articles] variant search: full text read for %d of %d articles, %d name the variant", sum(examined.values()), len(arts), len(found))
     snippets_examined[0] = sum(examined.values())
@@ -1970,28 +2257,51 @@ def _fulltext_note(n_arts: int, vids: list) -> str:
     return note
 
 
-def _epmc_search_both(req, extra: str, page_size: int, result_type: str) -> list:
-    """Europe PMC first; when it fails or finds nothing, the same search in NCBI PubMed/PMC (pmc.ncbi.nlm.nih.gov). Rows carry "_src" when from NCBI."""
+def _epmc_search_both(req, extra: str, page_size: int, result_type: str, phase: int = 1) -> tuple:
+    """One phase of the search on the Europe PMC side: stage `phase` in Europe PMC; when it fails or finds nothing, the same stage in NCBI PubMed/PMC
+    (pmc.ncbi.nlm.nih.gov). Returns (rows, found): found = the stage's query found articles (the references of the relation, looked up in phase 1, do not count).
+    Rows carry "_src" when from NCBI."""
     epmc_err = None
     rows: list = []
+    found = False
     try:
-        rows = _epmc_search_both_epmc(req, extra, page_size, result_type)
+        rows, found = _epmc_search_both_epmc(req, extra, page_size, result_type, phase)
     except Exception as exc:
         epmc_err = exc
-        log.warning("[articles] Europe PMC search failed (%s): trying NCBI", type(exc).__name__)
-    if rows:
-        return rows
+        log.warning("[articles] Europe PMC search (phase %d) failed (%s): trying NCBI", phase, type(exc).__name__)
+    if found:
+        return rows, True
     try:
-        rows = ncbi_articles.search_articles(req.source, req.target, req.refs, page_size, full_text_only="HAS_FT" in extra,
-                                              source_extra=getattr(req, "source_extra", None), target_extra=getattr(req, "target_extra", None))
+        # the references are looked up by NCBI only when Europe PMC could not do it (phase 1 failed)
+        nrows = ncbi_articles.search_articles(req.source, req.target, req.refs if (epmc_err is not None and phase == 1) else [], page_size,
+                                              full_text_only="HAS_FT" in extra, source_extra=getattr(req, "source_extra", None),
+                                              target_extra=getattr(req, "target_extra", None), phase=phase)
     except Exception as exc:
-        log.warning("[articles] NCBI search failed: %s", type(exc).__name__)
+        log.warning("[articles] NCBI search (phase %d) failed: %s", phase, type(exc).__name__)
         if epmc_err is not None:
             raise epmc_err
-        raise
-    if rows:
-        log.info("[articles] %d articles from NCBI PubMed/PMC", len(rows))
-    return rows
+        return rows, False
+    if nrows:
+        log.info("[articles] phase %d: %d articles from NCBI PubMed/PMC", phase, len(nrows))
+    return rows + nrows, bool(ncbi_articles.NCBI_QUERY_RAN.get("n") == phase)
+
+
+def _epmc_link(x: dict) -> str:
+    """links to the pages of an article at the sources that found it: [Europe PMC] and/or [ScienceDirect] (the PMID / DOI links of the line remain as the fallback).
+    Which links are present tells where the article was found"""
+    found = x.get("_found") or [x.get("_src") or "Europe PMC"]
+    out = ""
+    if "Europe PMC" in found:
+        pmid, pmcid = str(x.get("pmid") or ""), str(x.get("pmcid") or "")
+        if pmid.isdigit():
+            out += f" [Europe PMC](https://europepmc.org/article/MED/{pmid})"
+        elif re.fullmatch(r"PMC\d{4,9}", pmcid):
+            out += f" [Europe PMC](https://europepmc.org/article/PMC/{pmcid})"
+    if "ScienceDirect" in found:
+        pii = str(x.get("pii") or "")
+        if re.fullmatch(r"[A-Za-z0-9]{8,30}", pii):
+            out += f" [ScienceDirect](https://www.sciencedirect.com/science/article/pii/{pii})"
+    return out
 
 
 def _found_in(x: dict) -> str:
@@ -2005,11 +2315,13 @@ def _src_label(rows: list) -> str:
     return " + ".join(sorted(srcs)) if srcs else "Europe PMC"
 
 
-def _epmc_search_both_epmc(req, extra: str, page_size: int, result_type: str) -> list:
+def _epmc_search_both_epmc(req, extra: str, page_size: int, result_type: str, phase: int = 1) -> tuple:
     """The most recent articles about the relation, newest first:
     1. the references that support the relation in the graph (the articles the relation came from; their text often names the entities
        differently from the graph, or only in the body, so a title/abstract search would miss them);
-    2. then articles that mention both entities in the title or abstract, until page_size is reached"""
+    2. then articles that mention both entities in the title or abstract, until page_size is reached
+    One phase only: the references are looked up in phase 1; the query of stage `phase` is run (for a variant relation the stages are run phase by phase, see
+    _articles_parallel). Returns (rows, found): found = the query found articles (or the references already fill the page)."""
     import urllib.parse
     out, seen = [], set()
     def key(x):
@@ -2020,7 +2332,7 @@ def _epmc_search_both_epmc(req, extra: str, page_size: int, result_type: str) ->
             if k and k not in seen:
                 seen.add(k)
                 out.append(x)
-    refs = [r for r in (req.refs or []) if isinstance(r, dict)]
+    refs = [r for r in (req.refs or []) if isinstance(r, dict)] if phase == 1 else []     # the references are looked up in the first phase only
     ids = []
     for r in refs[:120]:
         p, d = str(r.get("pmid") or "").strip(), str(r.get("doi") or "").strip()
@@ -2042,19 +2354,37 @@ def _epmc_search_both_epmc(req, extra: str, page_size: int, result_type: str) ->
     out.sort(key=lambda x: str(x.get("firstPublicationDate") or x.get("pubYear") or ""), reverse=True)
     out.sort(key=lambda x: 0 if x.get("_ref") else 1)
     out = out[:page_size]
-    if len(out) < page_size:
-        pair = _epmc_pair_query(req)
-        if pair:
-            query = f"{pair} AND {extra} sort_date:y"
-            url = ("https://www.ebi.ac.uk/europepmc/webservices/rest/search?format=json&resultType=%s&pageSize=%d&query=%s"
-                   % (result_type, page_size, urllib.parse.quote(query)))
-            add(json.loads(_epmc_get(url)).get("resultList", {}).get("result", []))
-            out = out[:page_size]
-    return out
+    found = False
+    if len(out) >= page_size:
+        return out, True                         # the references of the relation fill the page: no query needed
+    vq = _epmc_variant_queries(req)
+    pair = vq[phase - 1] if vq and phase <= len(vq) else (_epmc_pair_query(req) if not vq and phase == 1 else "")
+    if pair:
+        # the articles found by the mutation phases (1, 2) are read in full by text matching, not by the LLM: an article without abstract (a poster) counts too
+        ex_q = "" if (vq and phase < 3 and extra == "HAS_ABSTRACT:y") else extra
+        query = f"{pair} AND {ex_q} sort_date:y" if ex_q else f"{pair} sort_date:y"
+        url = ("https://www.ebi.ac.uk/europepmc/webservices/rest/search?format=json&resultType=%s&pageSize=%d&query=%s"
+               % (result_type, page_size, urllib.parse.quote(query)))
+        resp = json.loads(_epmc_get(url))
+        got = resp.get("resultList", {}).get("result", [])
+        try:
+            _EPMC_HITS[(id(req), phase)] = int(resp.get("hitCount") or len(got))
+        except (TypeError, ValueError):
+            _EPMC_HITS[(id(req), phase)] = len(got)
+        log.info("[epmc] phase %d: %d articles (%d matched)", phase, len(got), _EPMC_HITS[(id(req), phase)])
+        if got:
+            found = True
+            _EPMC_QUERY_RAN[id(req)] = phase
+            add(got)
+    return out[:page_size], found
 
 
-def _query_note(req) -> str:
-    """The search terms that were used, shown to the user under the heading of the article summaries (Europe PMC/NCBI query and, when a key is set, ScienceDirect's)"""
+def _query_note(req, phase: int = 0, engines: Optional[set] = None) -> str:
+    """The search terms that were used, shown to the user under the heading of the article summaries (Europe PMC/NCBI query and, when a key is set, ScienceDirect's).
+    With `phase` (and `engines`, a set of "Europe PMC" / "ScienceDirect" / "NCBI ..."): only the query of that phase run by those engines - the one that found a group of articles.
+    """
+    if _REFS_ONLY.get(id(req)) and not phase:
+        return f"*The articles are the most recent of the {_REFS_ONLY[id(req)]} supporting references of this relation; no search for additional articles was needed.*"
     def terms(names: List[str], cap: int) -> str:
         cleaned = ncbi_articles.smart_terms(names, cap)
         return "(" + " OR ".join(('"' + c + '"') if " " in c else c for c in cleaned) + ")" if cleaned else ""
@@ -2064,21 +2394,72 @@ def _query_note(req) -> str:
         return f"({own} OR ({ex} AND ({' OR '.join(words)})))" if ex else own
     w = ncbi_articles.VARIANT_WORDS
     se, te = getattr(req, "source_extra", None), getattr(req, "target_extra", None)
-    if bool(se) != bool(te):
-        vo, vx, ot = (req.source, se, req.target) if se else (req.target, te, req.source)
-        q = "((" + (ncbi_articles.variant_own_group(vo, True, 10) or terms(vo, 10)) + " AND " + terms(ot, 10) + ") OR (" + terms(vx, 10) + " AND (" + " OR ".join(w) + ") AND " + terms(ot, 10) + "))"
-        lines = ["Search query used (Europe PMC; the variant and the other entity in the whole text, the protein only in title or abstract): " + q]
+    vq = _epmc_variant_queries(req)
+    # the last phase that was run: the phase in which an engine found articles (the later phases were not run, for any engine); 0 = nothing found, all phases ran
+    reached = max(_EPMC_QUERY_RAN.get(id(req), 0), _SD_QUERY_RAN.get("n", 0), ncbi_articles.NCBI_QUERY_RAN.get("n", 0))
+    if vq:
+        ran = _EPMC_QUERY_RAN.get(id(req), 0)
+        def shown(q: str) -> str:
+            return re.sub(r"TITLE_ABS:", "", q)
+        lines = []
+        for n, q in enumerate(vq, 1):
+            if phase and (n != phase or (engines is not None and "Europe PMC" not in engines)):
+                continue
+            if reached and n > reached:
+                continue                         # a phase that was not run is not shown
+            where = "title or abstract" if "TITLE_ABS:" in q else "the whole text"
+            hits = _EPMC_HITS.get((id(req), n))
+            state = "" if not reached else (f" - found {hits if hits else 'the'} article{'' if hits == 1 else 's'}" if ran == n else " - found nothing")
+            head = f"Search query {n} (Europe PMC, {where}" + ("; run only if the queries before it find nothing" if n > 1 else "") + state + "): "
+            lines.append(head + shown(q))
+    elif phase and (phase != 1 or (engines is not None and "Europe PMC" not in engines)):
+        lines = []
     else:
         lines = ["Search query used (Europe PMC, title or abstract): " + entity(req.source, se, 10, 10, w) + " AND " + entity(req.target, te, 10, 10, w)]
+    def stage_lines(engine: str, queries: list, ran: int, hit_counts: Optional[dict] = None) -> list:
+        """one line per query: when there are two, the second is run only if the first finds nothing; the state tells which one found the articles"""
+        if phase and engines is not None and not any((engine.startswith("NCBI") and e.startswith("NCBI")) or e == engine for e in engines):
+            return []
+        if len(queries) < 2:
+            return [f"Search query used ({engine}): " + q for q in queries] if (not phase or phase == 1) else []
+        out = []
+        for n, q in enumerate(queries, 1):
+            if phase and n != phase:
+                continue
+            if reached and n > reached:
+                continue                         # a phase that was not run is not shown
+            hits = hit_counts.get(n) if hit_counts else None
+            state = "" if not reached else (f" - found {hits if hits else 'the'} article{'' if hits == 1 else 's'}" if ran == n else " - found nothing")
+            out.append(f"Search query {n} ({engine}" + ("; run only if the queries before it find nothing" if n > 1 else "") + state + "): " + q)
+        return out
     if (getattr(req, "sd_api_key", "") or "").strip():
-        sw = ['"variant"', '"mutation"']
-        def sd_entity(names, extra):
-            if not extra:
-                return terms(names, 3)
-            own = ncbi_articles.variant_own_group(names, False, 2, 4) or terms(names, 2)
-            return f"({own} OR ({terms(extra, 1)} AND ({' OR '.join(sw)})))"
-        lines.append("Search query used (ScienceDirect): " + sd_entity(req.source, se) + " AND " + sd_entity(req.target, te))
+        lines += stage_lines("ScienceDirect", _sd_queries(req), _SD_QUERY_RAN.get("n", 0), _SD_HITS)
+    if ncbi_articles.NCBI_QUERY_RAN.get("n") and (not phase or any(e.startswith("NCBI") for e in (engines or {"NCBI"}))):           # the NCBI fallback was used: its query too
+        lines += stage_lines("NCBI PubMed, title or abstract", ncbi_articles.pubmed_queries(req.source, req.target, se, te), ncbi_articles.NCBI_QUERY_RAN["n"])
     return "\n\n".join(lines)
+
+
+def _header_query(req) -> str:
+    """the query lines at the top of the answer: only the note that no search was needed; the queries stand in front of the articles they found (_origin_note)"""
+    return (_query_note(req) + "\n") if _REFS_ONLY.get(id(req)) else ""
+
+
+def _origin_note(req, items: list) -> str:
+    """Where the articles of one section of the answer come from, in front of the section: the supporting references of the relation in the database (no search found them),
+    or the query (phase and engine) that found them. items = [(number, article row)]"""
+    groups: dict = {}
+    for i, x in items:
+        key = ("ref",) if x.get("_ref") else (x.get("_phase", 1),)
+        groups.setdefault(key, []).append(i)
+    out = []
+    for key, nums in groups.items():
+        tag = ", ".join(f"[{n}]" for n in sorted(nums))
+        if key == ("ref",):
+            out.append(f"*{tag}: supporting references of this relation in the database (not found by a search).*")
+        else:
+            q = _query_note(req, key[0])             # the queries of that phase of every engine, together
+            out.append(f"*{tag} found by:*" + ("\n\n" + q if q else ""))
+    return "\n\n".join(out)
 
 
 _SD_HOST = "api.elsevier.com"
@@ -2169,28 +2550,78 @@ def _sd_abstract(doi: str, api_key: str) -> str:
     try:
         d = _sd_call("GET", "/content/article/doi/" + urllib.parse.quote(doi, safe="/") + "?view=META_ABS", api_key, None, 20)
         cd = (d.get("full-text-retrieval-response") or {}).get("coredata") or {}
-        return " ".join(_html.unescape(re.sub(r"<[^>]+>", " ", str(cd.get("dc:description") or ""))).split())
+        return _clean_text(cd.get("dc:description"))
     except Exception as exc:
         log.warning("[sciencedirect] an abstract could not be retrieved: %s", type(exc).__name__)
         return ""
 
 
-def _sd_search_both(req, page_size: int, with_abstracts: bool = True) -> list:
+_SD_HITS: Dict[int, int] = {}            # phase -> number of articles the ScienceDirect query matched (resultsFound), for the note under the heading
+_SD_QUERY_RAN: Dict[str, int] = {}      # {"n": number of the query that found the articles} of the last ScienceDirect search, for the note under the heading
+
+
+_SD_QS_MAX = 500      # the API refuses a "qs" longer than 500 characters (HTTP 400 "qs must not exceed 500 characters in length")
+_SD_MAX_CONNECTORS = 8      # the ScienceDirect website refuses more than 8 Boolean connectors per field ("Use fewer boolean connectors (max 8 per field)"): the queries stay within it so that they also work when pasted into the website
+
+
+def _sd_fit(groups: List[List[str]], build) -> str:
+    """The query build(groups) with as many terms as fit into 500 characters: while it is too long the last term of the longest group goes (the terms of a group
+    are ordered by importance: the first ones are the main name and the commonest synonyms); a group keeps at least one term"""
+    groups = [list(g) for g in groups]
+    q = build(groups)
+    while len(q) > _SD_QS_MAX:
+        longest = max(groups, key=len)
+        if len(longest) <= 1:
+            break
+        longest.pop()
+        q = build(groups)
+    return q
+
+
+def _sd_queries(req) -> list:
+    """ScienceDirect queries (field qs: at most 500 characters and 8 Boolean connectors each) for the relation, to be run phase by phase: for a relation with a variant the
+    three stages of ncbi_articles.variant_stages, else one query. The 8 connectors are spent as: AND between two groups (1) + OR inside the groups:
+      1. variant names (4 OR = 5 terms) AND disease (3 OR = 4 terms);   2. variant names (5 terms) AND protein (4 terms);
+      3. protein (3 terms) AND (variant OR mutation) AND disease (4 terms): 2 OR + 1 OR + 3 OR + 2 AND = 8."""
+    q = lambda terms: "(" + " OR ".join('"' + t + '"' for t in terms) + ")"
+    st = ncbi_articles.variant_stages(req.source, req.target, getattr(req, "source_extra", None), getattr(req, "target_extra", None))
+    if st:
+        out = []
+        if st["forms"] and st["other"]:
+            out.append(_sd_fit([st["forms"][:5], st["other"][:4]], lambda g: f"{q(g[0])} AND {q(g[1])}"))
+        if st["forms"] and st["protein"]:
+            out.append(_sd_fit([st["forms"][:5], st["protein"][:4]], lambda g: f"{q(g[0])} AND {q(g[1])}"))
+        if st["protein"] and st["other"]:
+            out.append(_sd_fit([st["protein"][:3], st["other"][:4]], lambda g: f'{q(g[0])} AND ("variant" OR "mutation") AND {q(g[1])}'))
+        return out
+    a, b = ncbi_articles.smart_terms(req.source, 10), ncbi_articles.smart_terms(req.target, 10)
+    return [_sd_fit([a[:5], b[:4]], lambda g: f"{q(g[0])} AND {q(g[1])}")] if a and b else []
+
+
+def _sd_search_both(req, page_size: int, with_abstracts: bool = True, phase: int = 1) -> list:
     """The most recent ScienceDirect articles that mention both entities (ScienceDirect Search V2:
     PUT /content/search/sciencedirect, sorted by date). Rows are shaped like the Europe PMC ones; the abstracts come from Article Retrieval."""
     from concurrent.futures import ThreadPoolExecutor
     key = _sd_cred(req)
-    a, b = _sd_expr(req.source, getattr(req, "source_extra", None)), _sd_expr(req.target, getattr(req, "target_extra", None))
-    if not key or not a or not b:
+    exprs = _sd_queries(req)
+    if not key or phase > len(exprs):
         return []
-    expr = a + " AND " + b
     res = []
+    expr = exprs[phase - 1]                  # one stage per call: the caller runs the phases one after the other (see _articles_parallel)
     try:                                     # "qs" is the field of ScienceDirect Search V2 that answers (a "tak" field returned nothing, even for a plain gene name)
         body = {"qs": expr, "display": {"offset": 0, "show": max(1, min(page_size * 2, 50)), "sortBy": "date"}}
-        res = _sd_call("PUT", "/content/search/sciencedirect", key, body).get("results") or []
+        resp = _sd_call("PUT", "/content/search/sciencedirect", key, body)
+        res = resp.get("results") or []
+        try:
+            _SD_HITS[phase] = int(resp.get("resultsFound") or len(res))
+        except (TypeError, ValueError):
+            _SD_HITS[phase] = len(res)
     except Exception as exc:
-        log.warning("[sciencedirect] search failed: %s", type(exc).__name__)
-    log.info("[sciencedirect] %d articles found", len(res))
+        log.warning("[sciencedirect] search (phase %d) failed: %s", phase, type(exc).__name__)
+        res = []
+    log.info("[sciencedirect] phase %d of %d: %d articles", phase, len(exprs), len(res))
+    if res:
+        _SD_QUERY_RAN["n"] = phase
     rows = []
     for x in res:
         doi = str(x.get("doi") or "").strip()
@@ -2198,8 +2629,9 @@ def _sd_search_both(req, page_size: int, with_abstracts: bool = True) -> list:
             continue
         authors = ", ".join(str(au.get("name") or "") for au in (x.get("authors") or [])[:6] if isinstance(au, dict))
         date = str(x.get("publicationDate") or x.get("loadDate") or "")
-        rows.append({"title": _html.unescape(re.sub(r"<[^>]+>", "", str(x.get("title") or ""))), "authorString": authors, "doi": doi,
-                     "pubYear": date[:4], "firstPublicationDate": date[:10], "_src": "ScienceDirect"})
+        rows.append({"title": _clean_text(x.get("title")), "authorString": authors, "doi": doi,
+                     "pubYear": date[:4], "firstPublicationDate": date[:10], "_src": "ScienceDirect",
+                     "pii": re.sub(r"[^A-Za-z0-9]", "", str(x.get("pii") or ""))})
     if not with_abstracts:
         return rows[:page_size]              # the Methods summary downloads the full text itself
     with ThreadPoolExecutor(max_workers=5) as pool:
@@ -2208,8 +2640,32 @@ def _sd_search_both(req, page_size: int, with_abstracts: bool = True) -> list:
     return [r for r in rows if r["abstractText"]][:page_size]
 
 
-def _sd_paragraphs(doi: str, api_key: str) -> str:
-    """all paragraph text of a ScienceDirect article (Article Retrieval, Elsevier XML); open-access and licensed articles have it, others come back without a body"""
+def _sd_tables(root) -> list:
+    """[(label + caption, header cells, [row cells...])] of the tables of an Elsevier XML article (CALS rows/entries or HTML tr/td)"""
+    loc = lambda el: el.tag.split("}")[-1]
+    cell = lambda c: " ".join("".join(c.itertext()).split())
+    out = []
+    for tb in root.iter():
+        if loc(tb) != "table" or not any(loc(c) in ("label", "caption") for c in tb):
+            continue                              # the inner CALS/HTML table has no label of its own: the wrapper (ce:table) is the one with the legend
+        title = " ".join(cell(c) for c in tb if loc(c) in ("label", "caption") and cell(c))
+        head, rows = [], []
+        for r in tb.iter():
+            if loc(r) not in ("row", "tr"):
+                continue
+            cells = [cell(c) for c in r if loc(c) in ("entry", "td", "th")]
+            in_head = any(loc(a) == "thead" for a in tb.iter() if r in list(a.iter()))
+            if (in_head or any(loc(c) == "th" for c in r)) and not head:
+                head = cells
+            elif any(cells):
+                rows.append(cells)
+        out.append((title, head, rows))
+    return out
+
+
+def _sd_paragraphs(doi: str, api_key: str, tables: Optional[list] = None) -> str:
+    """all paragraph text of a ScienceDirect article (Article Retrieval, Elsevier XML); open-access and licensed articles have it, others come back without a body.
+    When a list is given, the article's tables are appended to it (see _sd_tables)"""
     import urllib.parse
     try:
         from defusedxml import ElementTree as ET
@@ -2217,6 +2673,8 @@ def _sd_paragraphs(doi: str, api_key: str) -> str:
         import xml.etree.ElementTree as ET
     raw = _sd_call("GET", "/content/article/doi/" + urllib.parse.quote(doi, safe="/"), api_key, None, 40, "text/xml")
     root = ET.fromstring(raw)
+    if tables is not None:
+        tables += _sd_tables(root)
     out = []
     for el in root.iter():
         if el.tag.split("}")[-1] in ("para", "simple-para"):
@@ -2259,22 +2717,63 @@ def _sd_methods(doi: str, api_key: str) -> str:
 
 
 def _articles_parallel(req, extra: str, page_size: int, result_type: str, with_abstracts: bool = True) -> list:
-    """Europe PMC (with the NCBI fallback) and ScienceDirect searched at the same time; the union, one row per DOI, newest first"""
+    """Europe PMC (with the NCBI fallback) and ScienceDirect searched at the same time; the union, one row per DOI, newest first.
+    The sequential queries of a variant relation run phase by phase: phase 1 in Europe PMC and in ScienceDirect at the same time, phase 2 only when neither found
+    articles, phase 3 only when neither found articles in phase 2 (a relation without a variant has one phase)."""
     from concurrent.futures import ThreadPoolExecutor
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        f_epmc = pool.submit(_epmc_search_both, req, extra, page_size, result_type)
-        f_sd = pool.submit(_sd_search_both, req, page_size, with_abstracts)
-        sd_rows = []
+    _SD_QUERY_RAN.clear()
+    _SD_HITS.clear()
+    _EPMC_HITS.clear()
+    _EPMC_QUERY_RAN.clear()
+    ncbi_articles.NCBI_QUERY_RAN.clear()
+    has_sd = bool(_sd_cred(req))
+    n_phases = max(len(_epmc_variant_queries(req)), len(_sd_queries(req)) if has_sd else 0, len(ncbi_articles.pubmed_queries(
+        req.source, req.target, getattr(req, "source_extra", None), getattr(req, "target_extra", None))), 1)
+    epmc_rows: list = []
+    sd_rows: list = []
+    epmc_errors: list = []
+    _REFS_ONLY.pop(id(req), None)
+    # A relation that is not a ClinVar relation and has enough supporting references needs no search: its page_size most recent references are the articles
+    # (their abstracts go to the LLM). The references are looked up first, alone; ScienceDirect is not searched then.
+    pre: dict = {}
+    refs_only = False
+    if not getattr(req, "clinvar", False) and [r for r in (req.refs or []) if isinstance(r, dict)]:
         try:
-            sd_rows = f_sd.result()
+            pre[1] = _epmc_search_both(req, extra, page_size, result_type, 1)
+            if pre[1][1] and pre[1][0] and all(x.get("_ref") for x in pre[1][0][:page_size]):
+                refs_only = True
+                epmc_rows = pre[1][0]
+                _REFS_ONLY[id(req)] = len([r for r in (req.refs or []) if isinstance(r, dict)])
+                log.info("[articles] the %d most recent of %d supporting references: no search", page_size, _REFS_ONLY[id(req)])
         except Exception as exc:
-            log.warning("[articles] ScienceDirect search failed: %s", type(exc).__name__)
-        try:
-            epmc_rows = f_epmc.result()
-        except Exception:
-            if not sd_rows:
-                raise
-            epmc_rows = []
+            pre.clear()                           # the normal phases below try again and report the failure
+            log.warning("[articles] supporting references could not be looked up: %s", type(exc).__name__)
+    for phase in ([] if refs_only else range(1, n_phases + 1)):
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_epmc = pool.submit((lambda p=phase: pre.pop(p)) if phase in pre else (lambda: _epmc_search_both(req, extra, page_size, result_type, phase)))
+            f_sd = pool.submit(_sd_search_both, req, page_size, with_abstracts, phase)
+            try:
+                rows, found = f_sd.result(), False
+                for x in rows:
+                    x.setdefault("_phase", phase)
+                sd_rows += rows
+                sd_found = bool(rows)
+            except Exception as exc:
+                log.warning("[articles] ScienceDirect search failed: %s", type(exc).__name__)
+                sd_found = False
+            try:
+                rows, found = f_epmc.result()
+                for x in rows:
+                    if not x.get("_ref"):
+                        x.setdefault("_phase", phase)
+                epmc_rows += rows
+            except Exception as exc:
+                epmc_errors.append(exc)
+                found = False
+        if found or sd_found:
+            break                                # a phase found articles: the later phases are not needed
+    if epmc_errors and len(epmc_errors) >= n_phases and not sd_rows and not epmc_rows:
+        raise epmc_errors[-1]                    # Europe PMC and NCBI failed in every phase and ScienceDirect found nothing
     out, seen = [], {}
     for x in epmc_rows + sd_rows:            # Europe PMC rows first, so a duplicate keeps the Europe PMC record
         k = str(x.get("doi") or "").lower() or x.get("pmid") or x.get("pmcid") or x.get("id")
@@ -2282,8 +2781,13 @@ def _articles_parallel(req, extra: str, page_size: int, result_type: str, with_a
         if k and k in seen:
             if lab not in seen[k]["_found"]:                 # the same article found by both searches
                 seen[k]["_found"].append(lab)
+            if x.get("pii") and not seen[k].get("pii"):
+                seen[k]["pii"] = x["pii"]
             continue
         x["_found"] = [lab]
+        for fld in ("title", "abstractText"):
+            if x.get(fld):
+                x[fld] = _clean_text(x[fld])
         if k:
             seen[k] = x
         out.append(x)
@@ -2317,35 +2821,49 @@ def relation_articles(req: RelationArticlesRequest):
     if not arts:
         return {"reply": f"No articles mentioning both {req.source[0]} and {req.target[0]} were found in Europe PMC, NCBI PubMed/PMC or ScienceDirect."}
     blocks, listing = [], []
-    vm = ncbi_articles.variant_match_terms(list(req.source) + list(req.target))
-    ncbi_articles.add_gene_names(vm, list(getattr(req, "source_extra", None) or []) + list(getattr(req, "target_extra", None) or []))
+    if getattr(req, "clinvar", False):       # only a ClinVar relation gets the variant-specific treatment (the variant's names are looked for in the articles' text)
+        vm = ncbi_articles.variant_match_terms(list(req.source) + list(req.target))
+        ncbi_articles.add_gene_names(vm, list(getattr(req, "source_extra", None) or []) + list(getattr(req, "target_extra", None) or []))
+    else:
+        vm = {"strong": [], "weak": [], "genes": []}
     vids = vm["strong"] + vm["weak"]
     snips = _variant_snippets(arts, vm, _sd_cred(req)) if vids else {}
     rel = f"{req.source[0]} -> {req.target[0]}" + (f" ({req.reltype}{', ' + req.effect if req.effect else ''})" if req.reltype else "")
     # An article that names the variant (rsID) in its title, abstract or full text needs no LLM: the sentence that names it is shown as it is
-    direct, rest = [], []
+    direct, rest, unconfirmed = [], [], []
+    shown_db: set = set()                      # the database sentences already shown: the same sentence is not repeated for the next article
     for i, x in enumerate(arts, 1):
-        abstract = " ".join(_html.unescape(re.sub(r"<[^>]+>", " ", x.get("abstractText", "") or "")).split())[:3500]
+        dbs = _ref_sentences(req, x, shown_db) if x.get("_ref") else []       # the sentence(s) of the relation's own database reference(s) to this article
+        abstract = _clean_text(x.get("abstractText"))[:3500]
         ids = " ".join(v for v in (("PMID " + x["pmid"]) if x.get("pmid") else "", ("DOI " + x["doi"]) if x.get("doi") else "") if v)
-        head = f"[{i}] {x.get('title', '')} ({x.get('authorString', '')[:80]}; {x.get('pubYear', '')}) {ids}" + _found_in(x) + (" [supporting reference of this relation]" if x.get("_ref") else "")
+        head = f"[{i}] {x.get('title', '')} ({x.get('authorString', '')[:80]}; {x.get('pubYear', '')}) {ids}" + _epmc_link(x) + (" [supporting reference of this relation]" if (x.get("_ref") and not dbs) else "")
         sent = _variant_sentences(f"{x.get('title', '')}. {abstract}", vm) if vids else ""
         if not sent and (i - 1) in snips:
             sent = snips[i - 1]
-        if sent:
-            direct.append((head, sent))
+        if sent or (dbs and vids):
+            direct.append((head, sent, dbs, i, x))        # a database reference sentence of a variant relation names the variant itself
+        elif vids and x.get("_phase", 3) < 3 and not x.get("_ref"):
+            unconfirmed.append((head, i, x))          # found by a mutation search (phase 1/2): not for the LLM, whatever its text offers
         else:
-            rest.append((i, head, abstract))
-    for i, head, abstract in rest:
+            rest.append((i, head, abstract + ("\nSENTENCE OF THE DATABASE REFERENCE TO THIS ARTICLE: " + " ".join(dbs) if dbs else ""), x))
+    for i, head, abstract, _x in rest:
         blocks.append(head + "\nABSTRACT: " + abstract)
         listing.append(head)
     direct_text = ""
     if direct:
         mark = re.compile("(" + "|".join(re.escape(v) for v in vids) + ")", re.I)
-        direct_text = ("**Articles that name " + ", ".join((vm["strong"] + vm["weak"][:2])[:3]) + "** (the sentences are quoted from the articles, not summarised):\n\n"
-                       + "\n\n".join(h + "\n   \u201c" + mark.sub(lambda m: "**" + m.group(0) + "**", t) + "\u201d" for h, t in direct))
+        direct_text = (_origin_note(req, [(i, x) for _h, _t, _d, i, x in direct]) + "\n\n"
+                       + "**Articles that name " + ", ".join((vm["strong"] + vm["weak"][:2])[:3]) + "** (each passage is quoted from the article, with the sentence before and after it; it is not summarised):\n\n"
+                       + "\n\n".join(h
+                                      + "".join("\n   **Database reference sentence from this article:** \u201c" + mark.sub(lambda m: "**" + m.group(0) + "**", d) + "\u201d" for d in dbs)
+                                      + ("\n   **Relevant sentences from the article:** \u201c" + mark.sub(lambda m: "**" + m.group(0) + "**", t) + "\u201d" if t else "")
+                                      for h, t, dbs, _i, _x in direct))
+    if unconfirmed:
+        direct_text += ("\n\n" + _origin_note(req, [(i, x) for _h, i, x in unconfirmed]) + "\n\n**Found by the mutation search, but no sentence naming the mutation could be extracted** (the full text is not available to the app, or "
+                        "the mutation is written in a form the text matching does not know; open the article to check):\n\n" + "\n\n".join(h for h, _i, _x in unconfirmed))
     if not rest:
-        log.info("[relation-articles] %d articles, all name the variant: no LLM call", len(arts))
-        return {"reply": f"*{len(arts)} most recent articles for {rel} ({_src_label(arts)})*\n{_query_note(req)}\n{_fulltext_note(len(arts), vids)}\n\n" + direct_text}
+        log.info("[relation-articles] %d articles, all found by the mutation search: no LLM call", len(arts))
+        return {"reply": f"*{len(arts)} most recent articles for {rel} ({_src_label(arts)})*\n{_header_query(req)}{_fulltext_note(len(arts), vids)}\n\n" + direct_text}
     system_prompt = ("You are a careful biomedical literature analyst. Use only the abstracts and the full-text sentences you are given; do not add facts from memory.")
     prompt = (f"These are {len(rest)} articles that mention both entities of the relation {rel}. Those marked [supporting reference of this relation] are the references "
               f"the database lists as evidence for it.\n\n"
@@ -2360,8 +2878,8 @@ def relation_articles(req: RelationArticlesRequest):
     llm = _effective_llm(req.llm)
     reply, _t = _call_llm_with_retries([{"role": "user", "content": prompt}], llm, system_prompt)
     log.info("[relation-articles] %d articles", len(arts))
-    head_txt = f"*{len(arts)} most recent articles for {rel} ({_src_label(arts)})*\n{_query_note(req)}\n{_fulltext_note(len(arts), vids)}\n\n"
-    return {"reply": head_txt + (direct_text + "\n\n---\n\n" if direct_text else "") + reply + "\n\n---\n" + "\n".join(listing)}
+    head_txt = f"*{len(arts)} most recent articles for {rel} ({_src_label(arts)})*\n{_header_query(req)}{_fulltext_note(len(arts), vids)}\n\n"
+    return {"reply": head_txt + (direct_text + "\n\n---\n\n" if direct_text else "") + _origin_note(req, [(i, x) for i, _h, _a, x in rest]) + "\n\n**LLM summary:**\n" + reply + "\n\n---\n" + "\n".join(listing)}
 
 
 _METHODS_TITLE_RE = re.compile(r"\b(materials?\s*(and|&)\s*methods?|methods?|experimental (procedures|section|design)|methodology|study design)\b", re.I)
@@ -2429,7 +2947,7 @@ def relation_methods(req: RelationArticlesRequest):
         for src in (("ncbi",) if x.get("_src") else ("epmc", "ncbi")):
             try:
                 if src == "epmc":
-                    t = _jats_methods(_epmc_get(f"https://www.ebi.ac.uk/europepmc/webservices/rest/{x['pmcid']}/fullTextXML", 40))
+                    t = _jats_methods(_pmc_xml(x["pmcid"]))
                 else:
                     t = _jats_methods(ncbi_articles.fetch_full_text_xml(x["pmcid"]))
                 if t.strip():
