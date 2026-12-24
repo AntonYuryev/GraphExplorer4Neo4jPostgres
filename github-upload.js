@@ -72,6 +72,7 @@ const FILES = [
   'relation_citation_runner.py', // Database -> Relation citation enrichment
   'relation_confidence_runner.py', // Database -> Relation confidence
   'ranking_runner.py',      // Ranking -> Indications for targets
+  'ranking_compare.py',     // compares the results of two ranking runs (usage in its docstring)
   'ranking_paginate.py',    // big result sheets of the ranking viewer (pages, sort, filter)
   'agent_service.py',
   'medscan_markup.py',      // Text2graph "Find entities": marks up text with a local Medscan installation (imported by text2cypher_agent.py)
@@ -99,6 +100,7 @@ const FILES = [
   'public/lib/relation-id.js',
   'public/lib/graph-format.js',   // the one graph JSON format (also required by server.js)
   'public/lib/rc-plot.js',        // Database -> Relation Citation enrichment -> Plot distribution
+  'public/lib/node-link.js',      // text-to-node links shared by the AI agents (LLM chat answers, Summarize)
   'public/vendor/cytoscape.min.js',
   'public/vendor/cytoscape-dagre.js',
   'public/vendor/cytoscape-klay.js',
@@ -129,7 +131,6 @@ const FILES = [
   'README.md',
   '.gitignore',
   '.github/workflows/codeql.yml',
-  'LICENSE',
   // documentation
   'docs/Graph_Explorer_FRD.docx',
   'docs/Graph_Explorer_User_Manual.docx',
