@@ -55,3 +55,4 @@ textblob>=0.17.1
 
 # Import RNEF / rnef_to_json (XML hardened against XXE)
 defusedxml>=0.7.1
+pypdf>=6.0.0
