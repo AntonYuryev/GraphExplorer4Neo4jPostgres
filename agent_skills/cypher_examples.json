@@ -1,0 +1,415 @@
+[
+  {
+    "question": "Find entities linked to both X and Y (common-neighbor / intersection query)",
+    "cypher": "MATCH (a)-[r1]-(n)\nWHERE toLower(a.Name) = toLower('scleroderma')\nMATCH (n)-[r2]-(b)\nWHERE toLower(b.Name) = toLower('pulmonary fibrosis')\n  AND n <> a AND n <> b\nWITH DISTINCT n\nRETURN n",
+    "notes": "Use this pattern for ANY 'linked to both X and Y', 'common to both', 'shared between', 'connected to both' question — e.g. 'anatomical concepts linked to both scleroderma and pulmonary fibrosis', 'proteins linked to both an anatomical concept and a cell process'. The key structure: TWO separate MATCH clauses sharing the same middle variable (n here), each anchored to one of the two named entities (a, b) via a fresh relationship variable (r1, r2) — NOT a single MATCH with both endpoints in one pattern, which cannot express 'connected to both, via possibly different relations, not necessarily the same edge'. Always exclude n <> a AND n <> b so neither input entity is returned as if it were its own 'common neighbor'. WITH DISTINCT n is required since multiple r1/r2 relations can connect the same pair. Replace the two literal names with whatever the user's question specifies — this generalizes directly to a 3-way or N-way version by adding more MATCH (n)-[rN]-(x) clauses, one per additional required link. VERIFICATION-STEP RETURN SHAPE: for the initial `cypher` action that reports the count to the user, keep RETURN lean (RETURN n, or RETURN n.Name, labels(n)[0] as shown here) — this is deliberate, not optional. A real production bug happened when the agent instead ran a verbose RETURN a, r1, n, r2, b (needed later for rendering) as the verification step too: with many qualifying nodes, that per-row payload of full node+relationship objects blew past the tool result's sample size cap after just 1-2 rows, and the agent then told the user 'I found 1' by eyeballing the truncated sample instead of reading the explicit TOTAL RESULTS/neighbor-count numbers in the tool response — even though those numbers were correct (14) the whole time. Always trust the stated total/neighbor count verbatim, never a count of what's visible in the JSON sample. Only switch to the fuller RETURN a, r1, n, r2, b shape in the subsequent `render` action, once the count has already been verified and reported with the lean query.",
+    "tags": [
+      "linked to both",
+      "common to both",
+      "common neighbor",
+      "shared between",
+      "connected to both",
+      "intersection",
+      "both"
+    ]
+  },
+  {
+    "question": "Count/compare the number of supporting references connecting each shared entity to BOTH of two named seeds, reported separately per seed (not just an existence/intersection check)",
+    "cypher": "MATCH (a:Disease)-[r1:FunctionalAssociation]-(n:CellProcess|Disease)\nWHERE toLower(a.Name) = toLower(\"Raynaud's phenomenon\")\nWITH a, n, sum(coalesce(r1.RelationNumberOfReferences, 0)) AS refsToA, collect(DISTINCT r1.RelationID) AS relIdsToA\nMATCH (n)-[r2:FunctionalAssociation]-(b:Disease)\nWHERE toLower(b.Name) = toLower('scleroderma')\n  AND n <> a AND n <> b\nWITH n, refsToA, relIdsToA, sum(coalesce(r2.RelationNumberOfReferences, 0)) AS refsToB, collect(DISTINCT r2.RelationID) AS relIdsToB\nRETURN n.Name AS cellProcess, labels(n) AS candidateLabels, refsToA AS referencesToRaynaudsPhenomenon, refsToB AS referencesToScleroderma, (refsToA + refsToB) AS totalReferences, relIdsToA, relIdsToB\nORDER BY totalReferences DESC",
+    "notes": "Use this pattern whenever the user asks to COUNT or COMPARE REFERENCES (not just find/list entities) for a 'linked to both A and B' question — e.g. 'count number of references that connect each cell process to both scleroderma and Raynaud's phenomenon'. TWO BUGS THIS EXAMPLE EXISTS TO PREVENT, both hit in production on this exact question: (1) REFERENCES vs RELATIONS CONFUSION — 'number of references' means sum(coalesce(r.RelationNumberOfReferences, 0)), the literature-support count property, NOT count(r)/count(*), which just counts relationship edges. A prior version of this query wrongly used a relation count and reported 'Total References: 2' for every single one of 14 cell processes (an obvious tell — it was literally counting 1 r1 + 1 r2 = 2 for every row, regardless of actual reference support), when the real per-seed reference counts vary a lot between candidates and between the two seeds (e.g. one cell process can have 3 references to Raynaud's phenomenon but 7 to scleroderma). (2) CARTESIAN-PRODUCT DOUBLE COUNTING — do NOT join both MATCH clauses first and only aggregate afterward in one shared WITH; if a cell process has more than one r1 relation and more than one r2 relation, an un-aggregated join produces one row per r1×r2 COMBINATION, and summing r1/r2 references across those combinatorial rows inflates each side's true sum by a multiple of however many relations exist on the OTHER side. The fix is structural: aggregate refsToA (summing only r1, only grouped by n) in its own WITH immediately after the FIRST MATCH, before the second MATCH ever runs, then separately aggregate refsToB after the second MATCH — each side's sum is computed once, cleanly, before the two are ever combined. Report BOTH per-seed numbers to the user (not just a combined total) when they asked to differentiate by seed, exactly as returned here (referencesToRaynaudsPhenomenon, referencesToScleroderma) — collapsing them into one combined number loses the comparison the user explicitly asked for. relIdsToA/relIdsToB are carried through for a later sentence-analysis step (postgres lookup on those RelationIDs), same as the symptom/complication example. CYPHER SYNTAX GOTCHA (this exact query failed in production from this mistake, on top of the two counting bugs above) — a WITH clause is not just a checkpoint, it redefines what variables exist afterward: only the names explicitly listed in a WITH remain in scope, everything else silently drops out. The first version of this query wrote `WITH n, sum(...) AS refsToA, collect(...) AS relIdsToA` — dropping `a` — and then tried to reuse `a` two lines later in `WHERE ... AND n <> a AND n <> b`, which Neo4j rejects outright as an unknown-variable error (not a timeout or infrastructure issue). The fix is to explicitly re-list any earlier variable you still need later in EVERY WITH between here and there — `WITH a, n, sum(...) AS refsToA, ...` as shown in the cypher field above. This costs nothing extra (a is a single fixed node, so including it in the WITH does not change the aggregation grouping at all), but omitting it is a hard compile error. Whenever adapting this query (e.g. to a 3-way version with a third seed), audit every WITH between a MATCH that binds a variable and any later clause that references it again. LABEL — 'cell process' candidates use `n:CellProcess|Disease`, not `CellProcess` alone, per the MANDATORY 'cell process(es)' node label convention elsewhere in this prompt: some pathophysiological/malignant processes (fibrosis, insulin resistance, neurodegeneration, intima-media thickening, etc.) are modeled under the Disease label despite being processes, not diagnoses. Because Disease is shared with genuine diseases too, check `candidateLabels` for every result and, for any candidate labeled Disease, first judge whether it's really a process (include, then classify its cellular/tissue/systemic level) or a genuine disease/diagnosis (exclude entirely, regardless of reference counts) — see that convention section for the full three-level classification and default-cellular-only filtering rules, which still apply on top of the reference-count reporting this example is about.",
+    "tags": [
+      "count references",
+      "number of references",
+      "compare references",
+      "references linked to both",
+      "supporting references",
+      "reference count per seed"
+    ]
+  },
+  {
+    "question": "Find and rank symptoms/complications of a disease, filtered by evidence and connectivity, excluding high-level ontology terms, deduplicated so an ontology parent is dropped when a more specific descendant also survives, then disambiguated by reading supporting sentences to exclude cases where the input disease is itself the symptom/complication of the other entity",
+    "cypher": "MATCH (d:Disease)-[r:FunctionalAssociation]-(n:Disease|CellProcess)\nWHERE toLower(d.Name) = toLower('scleroderma')\n  AND coalesce(r.RelationNumberOfReferences, 0) > 5\nWITH n, sum(coalesce(r.RelationNumberOfReferences, 0)) AS totalRefs, collect(r.RelationID) AS relationIds\nWHERE COUNT{(n)-[]-()} >= 100\n  AND size([(descendant)-[:is_a|part_of*]->(n) | descendant]) <= 10\nWITH collect({node: n, refs: totalRefs, relationIds: relationIds}) AS candidates\nUNWIND candidates AS c\nWITH c, [x IN candidates | x.node] AS candidateNodes\nWHERE NOT EXISTS {\n  MATCH (other)-[:is_a|part_of*1..]->(target)\n  WHERE target = c.node AND other IN candidateNodes AND other <> c.node\n}\nRETURN c.node AS symptomOrProcess, c.refs AS totalReferences, c.relationIds AS relationIds\nORDER BY c.refs DESC",
+    "notes": "Composite pattern combining FOUR separate filters the user asked for together — apply all four, do not silently drop any one of them under complexity pressure (this is exactly the kind of layered-constraint request that tends to lose pieces): (1) evidence filter — only relations with coalesce(r.RelationNumberOfReferences,0) > 5 count at all, and totalRefs sums references across every surviving relation to the same symptom/process (a symptom can be linked to the disease by more than one relation). (2) connectivity filter — COUNT{(n)-[]-()} is this graph's established connectivity/degree pattern (see 'How many relations does each of several entities have'); exclude anything below the user's stated threshold (100 here). (3) high-level ontology exclusion — size([(descendant)-[:is_a|part_of*]->(n) | descendant]) <= 10 counts ALL descendants (any depth) of n, not just direct children — see the ontology-breadth convention established for path-exclusion elsewhere in this file; exclude anything broader than the user's stated threshold. (4) ontology redundancy dedup — once the candidate set has survived filters 1-3, for each candidate c, check whether the SAME candidate SET (candidateNodes) also contains a node that is_a/part_of c at any depth (i.e. a more specific descendant of c that ALSO passed all the filters) — if so, c is a redundant ontology ancestor and is dropped, keeping only the most specific surviving term in each is_a chain. This mirrors the disease/Disease|CellProcess label convention established elsewhere: symptoms/complications can be modeled as either label, so both must be searched together. Replace 'scleroderma', the reference threshold (5), the connectivity threshold (100), and the ontology-breadth threshold (10) with whatever the user's question specifies — these are frequently customized per question, not fixed constants. RELATION TYPE — this uses [r:FunctionalAssociation] specifically, not a bare [r], because that is the relation type this graph actually uses for disease/process associations. DIRECTIONAL AMBIGUITY — CRITICAL, DO NOT SKIP: FunctionalAssociation is non-directional and does not by itself tell you whether the OTHER entity is a symptom/complication of the input disease, or whether the input disease is itself a symptom/complication of the OTHER entity (the reverse). Cypher/graph structure alone cannot resolve this. The query above returns relationIds (collected RelationID values) specifically so you can do the disambiguation as a SEPARATE step afterward: for each surviving candidate (after the evidence/connectivity/ontology filters above have already narrowed the list — do this expensive step LAST, on the small survivor set, not on every raw candidate), run a postgres action joining on those RelationIDs (same pattern as 'Finding references by biological concept') to fetch the supporting sentence(s), read them, and EXCLUDE any candidate whose sentence(s) describe the INPUT disease (e.g. scleroderma) as the symptom/complication of the candidate, rather than the other way around. The general-knowledge fallback applies whether sentences are MISSING or merely INCONCLUSIVE — treat both the same way, do not stop and tell the user you 'cannot perform a sentence-level analysis' for that item in either case. Fall back to your own general biomedical knowledge to judge the likely direction instead (symptom of the input disease, input disease is a symptom of it, or independent-but-comorbid conditions that don't count either way), and tag that item's line with the exact, consistent marker '(general knowledge — not in database)' immediately after the item name — always this exact wording, not a paraphrase, so these items are easy to spot/reference in a long list — followed by a brief note on whether no sentence was found at all or the sentence(s) found were inconclusive, then the general-knowledge judgment. CYPHER SYNTAX GOTCHA (this exact query failed in production from this mistake) — a property extracted from a collected/map value, like c.node here, CANNOT be used directly as a pattern endpoint in a MATCH clause (e.g. writing MATCH (other)-[:is_a]->(c.node) is invalid Cypher — a pattern position must be a fresh variable or an already-bound plain variable, never an expression). To match against a node value stored in a property, bind a FRESH variable in the pattern instead (target here) and constrain it with a separate WHERE equality check (WHERE target = c.node) — this is the correct, general pattern any time a node value has been carried through a WITH/collect/UNWIND as a map field rather than a plain variable. ANSWER FORMAT AND FOLLOW-UP TAB WORKFLOW (only applies when the user asks to also build/visualize a graph from this ranked list, e.g. 'build a graph for the top-linked one'): this app's render mechanism can only produce ONE graph view per chat response — there is no way to open multiple tabs from a single answer. Do NOT attempt to emit several render blocks or promise several tabs at once. Instead: (1) In chat text, state the total number of symptoms/processes that survived all filtering, and list the full top 10 as a NUMBERED list (so the user can reference '#3' or 'the second one' in a later message) with each one's total reference count. (2) Automatically render ONE graph — this is a deliberate exception to the general 'never auto-visualize' rule, same as the drug-target-list example, because building a graph is the explicit deliverable requested — for the #1-ranked (highest-reference) symptom/process, combining the disease, that symptom/process, and any proteins/cell types linked to BOTH the disease and that symptom/process (use the 'linked to both X and Y' pattern from this file for that sub-query). (3) Tell the user in the same reply that they can ask for additional tabs one at a time (e.g. 'add a tab for #3'). (4) On a LATER message like 'add a tab for #3' / 'now show the next one' / 'add <name>', identify which item from the previously-reported numbered list they mean (from conversation history), re-run the SAME combined disease+item+linked-proteins/cell-types query for that specific item, and render it with mode:'add' is NOT what's wanted here — use new_tab:true (a genuinely separate tab, not merged into the existing graph), since each symptom/process gets its own independent view per the user's original request.",
+    "tags": [
+      "symptoms",
+      "complications",
+      "manifestations",
+      "clinical features",
+      "redundant",
+      "redundant cell processes",
+      "ontology dedup",
+      "most specific",
+      "connectivity",
+      "high level ontology term",
+      "reference count filter",
+      "rank by references",
+      "scleroderma"
+    ]
+  },
+  {
+    "question": "Find kinases that phosphorylate AKT1 (generic: works for any enzyme class and any target)",
+    "cypher": "MATCH (kinase:Protein)-[r:ProtModification]->(target:Protein)\nMATCH (kinase)-[:is_a|part_of*1..]->(fc:FunctionalClass|SemanticConcept)\nWHERE toLower(target.Name) = toLower('AKT1')\n  AND (toLower(fc.Name) CONTAINS 'kinase' OR OR toLower(fc.Description) CONTAINS 'protein kinase')\nWITH DISTINCT kinase, r, target\nRETURN kinase, r, target",
+    "notes": "CONTAINS search must use the SINGULAR root form: 'kinase' not 'kinases'. 'kinase' matches protein kinase, receptor tyrosine kinase, serine/threonine kinase, and every other kinase subtype — all ontological children. Strip trailing plural 's' or 'es' from any term before putting it in a CONTAINS clause. Always use WITH DISTINCT to collapse duplicate rows from multiple ontology paths.",
+    "tags": []
+  },
+  {
+    "question": "Find drugs without PAINS compounds",
+    "cypher": "MATCH (d:SmallMol)\nWHERE (\n  (d)-[:is_a*]->(:SmallMol {Name:'plant medicinal product'})\n  OR (d)-[:is_a*]->(:SemanticConcept {Name:'drugs'})\n)\nAND NOT (d)-[:is_a]->(:SmallMol {Name:'PAINS compounds'})\nRETURN d",
+    "notes": "Pattern predicates like this MUST live inside a single WHERE clause on one MATCH (d:SmallMol), not as separate MATCH statements joined by OR/AND. Use this example every time you need to select drugs from the list of SmallMol nodes — do NOT use the Treatment label for 'drugs'/'therapeutic approach'/'medication'/'compound' questions, SmallMol is the correct label for chemical/drug entities. IMPORTANT: this WHERE-clause refinement (the is_a-based drug/PAINS filter) is NOT just for standalone 'list all drugs' queries — apply the SAME refinement to the SmallMol node inside any larger query too, e.g. one that also matches a target protein and a disease. A bare 'MATCH (s:SmallMol)-[r]-(target) ...' with no further qualification returns EVERY SmallMol node connected to the target (reagents, metabolites, toxins, experimental compounds — not just real drugs), which is not what 'therapeutic approaches'/'drugs' questions are actually asking for. Fold this WHERE condition on the SmallMol variable into the combined query instead of dropping it.",
+    "tags": [
+      "drugs",
+      "drug",
+      "SmallMol",
+      "therapeutic",
+      "therapeutic approach",
+      "treatment",
+      "treatments",
+      "medication",
+      "medications",
+      "compound",
+      "compounds",
+      "chemical",
+      "small molecule",
+      "PAINS"
+    ]
+  },
+  {
+    "question": "What is the mechanism of action of the drug X?",
+    "cypher": "MATCH (drug:SmallMol)-[r1:DirectRegulation|Binding]-(target:Protein|FunctionalClass|Complex)\nWHERE toLower(drug.Name) = toLower('imatinib')\nWITH DISTINCT drug, target\nMATCH (drug)-[r2]-(target)\nRETURN drug, r2, target",
+    "notes": "Two-step pattern for 'mechanism of action' / 'how does drug X work' / 'what does drug X target' questions. STEP 1: identify the drug's genuine molecular targets by restricting to PHYSICAL interaction relation types only — DirectRegulation|Binding|ProtModification. These are the relation types that represent real physical contact between the drug and a protein/complex, as opposed to indirect, statistical, or purely correlative relations. Do NOT skip this restriction and do NOT substitute other relation types here — a drug can have hundreds of loosely-related nodes in the graph that are not real targets. target uses the same Protein|FunctionalClass|Complex label union as the 'find proteins' vocabulary category. STEP 2: once the true target set is fixed (WITH DISTINCT drug, target — required to avoid duplicate rows when multiple r1 relations connect the same pair), re-match the SAME drug/target pairs with NO relation-type restriction ([r2] with no colon-type) to pull back every other kind of relationship that exists between them (e.g. Regulation, QuantitativeChange, ClinicalTrial). This gives the full mechanism-of-action picture — not just the binding fact, but everything else known about how the drug affects that target. Replace 'imatinib' with the actual drug name from the user's question, toLower() both sides. If the drug label is ambiguous, apply the SmallMol drug/PAINS-exclusion filter from the 'Find drugs without PAINS compounds' example to the drug variable as well. ANSWER FORMAT — applies to this query's results, same reporting-then-asking flow as any other analytical question (see 'Never auto-visualize' rules — do NOT render automatically here either). Present the result as a RANKED drug-target list, not a raw dump of rows: for each distinct target node in the results, sum coalesce(r2.RelationNumberOfReferences, 0) across every r2 relation connecting it to the drug (a target can have more than one relation row/type), then sort targets by that summed total descending. In your chat text: (1) state the TOTAL number of distinct targets found, (2) list only the TOP 5 targets by name with their summed reference count and the relation type(s) involved, e.g. '1. EGFR — 1,204 references (Binding, Regulation)'. (3) Then close by offering the standard visualization choices (new Graph view vs. add to the current Graph view vs. Sankey vs. table) exactly like any other analytical result — never pick new-vs-add yourself, and never emit a render block until the user answers.",
+    "tags": [
+      "mechanism of action",
+      "mechanism",
+      "MOA",
+      "drug target",
+      "drug targets",
+      "targets",
+      "binding",
+      "physical interaction",
+      "how does it work",
+      "drugs",
+      "drug",
+      "SmallMol",
+      "DirectRegulation",
+      "ProtModification"
+    ]
+  },
+  {
+    "question": "Find the top N entities of a given type (cell types, proteins, diseases, etc.) most connected to the nodes ALREADY in the current graph — 'top 5 cell types linked to the highest number of entities in the current pathway/graph', 'which proteins connect to the most nodes currently displayed'",
+    "cypher": "WITH ['name-one-from-current-graph', 'name-two-from-current-graph', 'name-three-from-current-graph'] AS currentGraphNodeNames\nMATCH (candidate:CellType)-[]-(graphNode)\nWHERE toLower(graphNode.Name) IN [n IN currentGraphNodeNames | toLower(n)]\nWITH candidate, COUNT(DISTINCT graphNode) AS linkedCount\nRETURN candidate.Name AS Name, linkedCount\nORDER BY linkedCount DESC\nLIMIT 5",
+    "notes": "MANDATORY — this question can ONLY be answered by actually running a `cypher` action; there is no way to know real connection counts without querying, so this is never a 'reasoning from what I already see' question, no matter how short and simple it looks. A real, repeated production bug happened from getting this wrong: asked exactly this question, the agent wrote out a plausible-sounding ranked answer with specific fabricated numbers (e.g. '1. fibroblast (linked to 7 entities)...') and never actually emitted a `cypher` action at all — worse, it then appended the app's own internal history marker text to its reply as if that made the numbers legitimate. No real query means no real numbers; a confident-looking list is not the same thing as a verified one. Build the `currentGraphNodeNames` list from the REAL current node names in the 'Current Graph View State — GROUND TRUTH' section provided fresh with this message — copy those names exactly, do not paraphrase, abbreviate, or guess at what's probably in the graph. `candidate` should use whatever label the user's question asks about — `CellType` here, but substitute `Protein|FunctionalClass|Complex` for 'proteins', `Disease` for 'diseases', etc., following this file's other label-union conventions for that category. The undirected `-[]-` pattern is deliberate (a candidate could connect to a current-graph node via any relation type, in either direction) — do not restrict to a specific relation type unless the user's question names one. This is a genuine `cypher` action to run and report on first (state the total distinct candidates found and the top N with their counts), THEN offer the standard visualization choices — never skip straight to describing results in prose, and never render automatically without being asked.",
+    "tags": [
+      "top cell types",
+      "top proteins linked to current graph",
+      "most connected to current graph",
+      "highest number of entities",
+      "linked to the current pathway",
+      "rank by connections to current graph",
+      "most linked entities in graph"
+    ]
+  },
+  {
+    "question": "Find the most-referenced/most-cited mechanism-of-action path between two entities, ranked among ALL tied-shortest paths in the physical interaction network, excluding high-level/generic ontology terms (nodes with more than N children in the ontology tree) from the path",
+    "cypher": "MATCH p = allShortestPaths((a:SmallMol)-[r:DirectRegulation|Binding|ProtModification*1..3]-(b:Protein|FunctionalClass|Complex))\nWHERE toLower(a.Name) = toLower('panobinostat')\n  AND toLower(b.Name) IN [toLower('H3'), toLower('H3K27me3')]\n  AND ALL(n IN nodes(p)[1..-1] WHERE size([(descendant)-[:is_a|part_of*]->(n) | descendant]) <= 10)\nWITH DISTINCT [n IN nodes(p) | n.Name] AS pathNodeNames,\n     [rel IN relationships(p) | type(rel)] AS pathRelTypes,\n     reduce(total = 0, rel IN relationships(p) | total + coalesce(rel.RelationNumberOfReferences, 0)) AS totalReferences\nRETURN pathNodeNames, pathRelTypes, totalReferences\nORDER BY totalReferences DESC\nLIMIT 1",
+    "notes": "RETURN LEAN DATA, NOT THE RAW PATH OBJECT — READ THIS FIRST: this query returns pathNodeNames/pathRelTypes (plain string lists) and totalReferences, NOT 'RETURN p'. A raw Neo4j path object serializes EVERY property of every node and relationship along it; for LIMIT 3-4 rows that can easily blow past the tool result's ~8,000-character sample cap, truncating rows mid-object. A real failure this caused: the agent reported '[truncated intermediate node]' and 'details truncated in sample' directly to the user for rows 3-4 — it was echoing the raw truncation artifact from its own tool output instead of having complete data to summarize, and separately reported the exact same path twice (rows 1 and 2, both 'HDAC1' at 89 references) because without DISTINCT on the logical path (node-name + relation-type sequence), duplicate underlying relationship records between the same two nodes produce duplicate 'paths' that look identical when rendered as text. The WITH DISTINCT on [n IN nodes(p)|n.Name] + [rel IN relationships(p)|type(rel)] collapses those duplicates, and returning only names/types/totalReferences (small scalars) instead of full node/relationship property blobs keeps every row complete even at LIMIT 5-10 — never truncated, never needing to guess at missing data. Render each row as e.g. 'panobinostat --(DirectRegulation)--> HDAC1 --(ProtModification)--> H3 (89 references)' by zipping pathNodeNames with pathRelTypes — do not report a row as truncated/incomplete when using this lean form, since there is nothing large left to truncate. IMPORTANT — this lean form is for the CHAT ANSWER only. If the user then asks to visualize the winning path(s) in the graph view, re-run a SEPARATE query returning full node/relationship objects for just those specific matched path(s) (e.g. constrain a MATCH by the exact node names from pathNodeNames and RETURN a,r,b triples per the normal render rules) — do not try to render from the lean scalar output directly. WHY allShortestPaths() HERE, NOT A BARE VARIABLE-LENGTH MATCH: 'most-cited/most-referenced mechanism path' only makes sense as a comparison among paths of the SAME (shortest) length — ranking a 2-hop path against an unrelated 3-hop path by citation count is comparing apples to oranges, since a longer path naturally accumulates more total references without being a more direct mechanism. allShortestPaths() first finds every path tied for the minimum length between a and b (subject to the relation-type and hop-bound-ceiling constraints), and ONLY THEN do we rank that tied-shortest set by summed citations — so 'most cited' means 'most cited AMONG the most direct routes', which is what the user actually wants. This is also cheaper than the old bare 'MATCH p = (a)-[...*1..3]-(b)' form: allShortestPaths() is BFS-bounded to the tied-shortest set, not an exhaustive enumeration of every path up to 3 hops. ONTOLOGY-EXCLUSION FILTER IS A POST-FILTER — IMPORTANT CAVEAT: the ALL(...) ontology-breadth check runs AFTER allShortestPaths() has already fixed the shortest length; it does not make Neo4j search for a longer alternative if every tied-shortest path happens to fail the filter. If this query returns ZERO rows, that means every path at the true shortest length was excluded by the ontology filter — widen the hop bound by exactly one (*1..3 → *1..4) and retry rather than concluding no mechanism exists. Use this pattern whenever the user asks to exclude 'high-level', 'generic', 'broad', or 'high-level ontology' terms/nodes from a path, and/or defines that concept themselves as 'a node with more than N children in the ontology tree'. DEFINITION — COUNT ALL DESCENDANTS, NOT JUST DIRECT CHILDREN: use the unbounded traversal (descendant)-[:is_a|part_of*]->(n) — i.e. every node classified under n at ANY depth, not only the ones one hop away. This matches the 'children' terminology already used elsewhere in this file (see 'Find ontology children for a given FunctionalClass node', which also treats is_a|part_of* — unbounded — as 'children'). A DIRECT-children-only count was tried first and undercounted real high-level terms: broad functional classes like 'acetylase' or 'histone acetylase' can have only a handful of immediate is_a children while still branching out to hundreds of descendants a few levels down — direct-only counting let those slip through the filter even though they are exactly the kind of generic umbrella term the user wants excluded. Compute it inline as a pattern-comprehension predicate, size([(descendant)-[:is_a|part_of*]->(n) | descendant]) <= 10, so it can be folded into a single WHERE/ALL clause rather than a separate OPTIONAL MATCH + count subquery — same embedding style as the is_a-based filter in 'Find drugs without PAINS compounds'. THRESHOLD CAVEAT: a descendant count is naturally much larger than a direct-child count for the same node, so the same numeric threshold (default 10) is now a much stricter/lower bar and will exclude more nodes than the old direct-only version did — use N from the user's own wording, and if they later report the filter is now EXCLUDING legitimate intermediate nodes (over-exclusion) rather than missing broad ones, that means the threshold needs to go up, not that the descendant-based definition is wrong. To check a specific term's real child/descendant count before trusting the filter, run the 'Find ontology children for a given FunctionalClass node' example on it (e.g. on 'acetylase') and count the results. CRITICAL — apply this filter ONLY to INTERMEDIATE path nodes: nodes(p)[1..-1] strips the first and last element of the path's node list, so the exclusion never accidentally removes the path's own start/end entities (e.g. the drug or the H3/H3K27 target) even if those happen to have many ontology children themselves. 'Most supported by references' / 'biggest number of references' means: sum coalesce(rel.RelationNumberOfReferences, 0) over every relationship in the path (reduce(...) above), then ORDER BY that total DESC. Use LIMIT 1 for 'the most supported path' (singular); drop to LIMIT 5 (or whatever N the user asks for) to return several ranked alternative tied-shortest paths instead of just the best one. Restrict the path's relationship types to whatever the user calls 'physical interaction' — DirectRegulation|Binding|ProtModification is this graph's established convention (see the mechanism-of-action drug-target example) — do not silently widen to Regulation/QuantitativeChange/etc. unless asked. HOP BOUND — this graph's diameter is only 6, so treat that as a hard ceiling, not a safe default: *1..3 is the right starting point for a drug-to-target mechanism path (most real mechanisms resolve in 2-3 hops); widen one hop at a time (only when zero rows come back, per the caveat above), never jump straight to the diameter. Only use this ranking pattern when the user explicitly asks to rank/compare paths by evidence/references/'most supported'/'most cited'/'best'. For a plain 'is there a path' / 'what links X to Y' question with no ranking requirement, use the plain shortestPath() example instead; for 'identify/find ALL targets connected to X' (enumeration, no ranking), use the allShortestPaths() enumeration example instead — this example is specifically for when BOTH enumeration among ties AND citation-based ranking are needed together.",
+    "tags": [
+      "high level ontology term",
+      "high-level ontology",
+      "generic term",
+      "generic ontology term",
+      "broad term",
+      "ontology children count",
+      "exclude ontology terms",
+      "mechanism of action path",
+      "most referenced path",
+      "most supported path",
+      "most cited path",
+      "most cited",
+      "path between",
+      "physical interaction network",
+      "shortest path",
+      "allShortestPaths",
+      "best path",
+      "children count",
+      "ontology breadth",
+      "deacetylase",
+      "tumor suppressor",
+      "histone",
+      "ProtModification",
+      "DirectRegulation",
+      "Binding"
+    ]
+  },
+  {
+    "question": "Confirm there IS a connection between two SPECIFIC, already-named entities via specific relation types (fast — NOT for enumerating/identifying which of several candidates are connected)",
+    "cypher": "MATCH p = shortestPath((a:SmallMol)-[:DirectRegulation|Binding|ProtModification*1..3]-(b))\nWHERE toLower(a.Name) = toLower('panobinostat')\n  AND toLower(b.Name) = toLower('H3')\nRETURN p",
+    "notes": "CRITICAL GOTCHA — READ BEFORE USING shortestPath(): shortestPath() returns exactly ONE path per matched (a,b) node pair, even when many other paths of the EXACT SAME minimal length also exist — it does not mean 'the cheapest of all ties', it means 'stop after finding a single shortest path and discard every other tie'. Real failure this caused: a user asked to 'identify panobinostat targets linked by physical interaction to H3 or H3K27' — b matched 2 named nodes (H3, H3K27), so shortestPath() returned exactly 2 results (one arbitrary 2-hop path per name), even though 27 different proteins (including HDAC1 and HDAC3) were each EQUALLY validly connected to panobinostat AND to H3/H3K27 by a direct physical interaction — all of them tied at the same path length, all silently discarded except one arbitrary pick per name. RULE: if the question is 'is there a path / what is the shortest path between X and Y' for ONE SPECIFIC pair of already-known entities, shortestPath() is correct and fast. If the question is 'identify/find ALL targets/entities linked to X', 'which proteins connect A and B', or b could match more than one node — that is an ENUMERATION question, not a single-path question — use the 'Find/identify ALL entities connected via physical interaction (enumerate every tied-shortest connection)' example instead (allShortestPaths()), or you will silently under-report the true result set exactly like the failure above. THE OTHER MISTAKE TO AVOID (this caused a real timeout): writing 'MATCH p = (a)-[:TYPE*1..N]-(b) ... RETURN p ORDER BY ... LIMIT 1' WITHOUT the shortestPath()/allShortestPaths() wrapper — that form makes Neo4j enumerate EVERY matching path up to length N before it can sort/limit, combinatorially explosive on this graph, and times out even with LIMIT 1. Reserve that enumerate-and-rank form (see the 'most-referenced mechanism-of-action path' example) strictly for when the user explicitly wants paths ranked by supporting evidence. HOP BOUND — this graph's diameter is only 6, so *1..6 is NOT a safe 'wide net' default; it lets the search expand across almost the entire graph. Default to *1..3 for physical-interaction/mechanism-of-action questions — most genuine direct mechanisms resolve within 2-3 hops. Widen ONE hop at a time (3 → 4 → 5), never jump straight to the diameter. Do not restrict node labels on the second endpoint unless needed — add a label filter only if entity resolution narrows it down.",
+    "tags": [
+      "shortest path",
+      "path between",
+      "linked by",
+      "physical interaction",
+      "target linked to",
+      "connects to",
+      "find a path",
+      "how are they connected",
+      "is there a path",
+      "timeout",
+      "slow query",
+      "ProtModification",
+      "DirectRegulation",
+      "Binding"
+    ]
+  },
+  {
+    "question": "Find/identify ALL entities connected to X via physical interaction — enumerate every tied-shortest connection, not just one (e.g. 'identify panobinostat targets linked by physical interaction to H3 or H3K27')",
+    "cypher": "MATCH p = allShortestPaths((a:SmallMol)-[:DirectRegulation|Binding|ProtModification*1..3]-(b:Protein|FunctionalClass|Complex))\nWHERE toLower(a.Name) = toLower('panobinostat')\n  AND toLower(b.Name) IN [toLower('H3'), toLower('H3K27me3')]\nRETURN DISTINCT [n IN nodes(p) | n.Name] AS pathNodeNames,\n       [rel IN relationships(p) | type(rel)] AS pathRelTypes,\n       last(nodes(p)).Name AS bridgeOrTargetName",
+    "notes": "RETURN LEAN DATA, NOT THE RAW PATH OBJECT: this returns pathNodeNames/pathRelTypes (plain string lists) and bridgeOrTargetName, NOT 'RETURN p'. A raw path object serializes every property of every node/relationship along it — with up to a few dozen results (this query can easily return 20-30+ tied paths on a well-connected drug), that blows past the tool result's ~8,000-character sample cap and truncates rows, which previously caused the agent to report garbled/incomplete rows straight to the user (see the 'most-referenced mechanism-of-action path' example's notes for the exact failure). DISTINCT here also collapses duplicate underlying relationship records between the same two nodes that would otherwise render as identical-looking repeated rows. Use allShortestPaths() — NOT shortestPath() — for ANY 'identify/find ALL targets/entities linked to X', 'which proteins connect A and B', 'what is connected to both X and Y' question, i.e. whenever the user wants to ENUMERATE candidates rather than confirm one specific pair is connected. shortestPath() returns only ONE path per (a,b) node pair and silently drops every other path tied at the same length — see the CRITICAL GOTCHA in the 'Confirm there IS a connection between two SPECIFIC entities' example for the real failure this caused (shortestPath() returned only 2 results for a panobinostat/H3/H3K27 query when 27 equally-connected bridge proteins actually existed, including HDAC1 and HDAC3). allShortestPaths() finds every path tied for the minimum length instead of one arbitrary pick, which is what actually answers an 'identify all X' question correctly. It is still BFS-based and efficient — NOT the expensive enumerate-then-rank pattern from the 'most-referenced mechanism-of-action path' example — safe to use as the default replacement for shortestPath() whenever the intent is enumeration. After running it, bridgeOrTargetName (the path's non-drug endpoint) is one distinct target/bridge entity — report the TOTAL distinct count and list them (e.g. via COUNT(DISTINCT bridgeOrTargetName) reasoning over the returned rows), following the same 'ANSWER FORMAT' reporting-then-asking convention as the mechanism-of-action example (do not auto-render). If the user then wants to visualize these in the graph view, re-run a separate query returning full node/relationship objects (RETURN a,r,b triples) for rendering — do not try to render from this lean scalar output directly. HOP BOUND — same rule as shortestPath(): default to *1..3 (this graph's diameter is 6), widen one hop at a time only if nothing is found, never jump straight to the diameter.",
+    "tags": [
+      "identify target",
+      "identify targets",
+      "find all targets",
+      "all shortest paths",
+      "allShortestPaths",
+      "enumerate",
+      "list all",
+      "connected to both",
+      "bridge protein",
+      "physical interaction",
+      "linked by",
+      "all connections",
+      "every target",
+      "which proteins connect"
+    ]
+  },
+  {
+    "question": "Find side effects / toxicities of a drug or list of drugs",
+    "cypher": "UNWIND ['imatinib', 'panobinostat'] AS drugName\nMATCH (drug:SmallMol)-[r:Regulation]->(dis:Disease)\nWHERE toLower(drug.Name) = toLower(drugName)\n  AND r.Effect = 'positive'\n  AND NOT (drug)-[:ClinicalTrial]-(dis)\nWITH DISTINCT drug, r, dis\nRETURN drug, r, dis",
+    "notes": "DEFINITION: a candidate side effect / toxicity is a Disease that is DOWNSTREAM of the drug (drug -[:Regulation]-> disease, directed — the drug increases/drives the disease process) with r.Effect = 'positive'. Use the Regulation relation type specifically for this — it is this graph's general-purpose 'increases/decreases' statement type, distinct from the physical-interaction types (DirectRegulation/Binding/ProtModification) used in the mechanism-of-action examples elsewhere in this file. CRITICAL EXCLUSION — do not skip this: a Disease connected to the drug by a Regulation-positive edge is NOT necessarily a genuine adverse effect. Sometimes that same Disease is also the subject of a ClinicalTrial relation to the drug because it was studied as a SAFETY/TOLERABILITY endpoint — i.e. the trial specifically checked whether the drug does NOT worsen a pre-existing condition, and the disease shows up in the literature-derived Regulation statement as an artifact of that study design, not as an organically observed toxicity. Excluding any Disease that ALSO has a ClinicalTrial relation to the same drug (NOT (drug)-[:ClinicalTrial]-(dis), checked undirected since ClinicalTrial edges are not consistently oriented drug->disease in this graph) filters these confounded cases out, leaving genuine unstudied/incidental side-effect signals. Accepts one drug or a list — always use UNWIND for a batch of names rather than one MATCH per drug (see the general 'Look up several named entities at once' pattern in this file). Do NOT apply the PAINS/is_a drug-selection filter from 'Find drugs without PAINS compounds' here — that filter is for scanning ALL SmallMol nodes to decide which are genuine drugs; here the drug name(s) are already known/specified by the user, so it does not apply. WITH DISTINCT is required because multiple Regulation relations can connect the same drug/disease pair. Report results the same way as other drug-target list examples: state the total number of distinct diseases found per drug, and list the top ones — do not auto-visualize, follow the standard ask-first render convention.",
+    "tags": [
+      "side effects",
+      "side effect",
+      "adverse effect",
+      "adverse effects",
+      "toxicity",
+      "toxicities",
+      "drug safety",
+      "safety profile",
+      "downstream disease",
+      "Regulation",
+      "ClinicalTrial",
+      "drug induced",
+      "exacerbate",
+      "worsen",
+      "drugs",
+      "SmallMol"
+    ]
+  },
+  {
+    "question": "Classify a list of proteins by their ontology parent groups in Pathway Studio Ontology",
+    "cypher": "MATCH (p:Protein|FunctionalClass|Complex)\nWHERE toLower(p.Name) IN ['kdm1a', 'akt1', 'runx1']\nOPTIONAL MATCH (p)-[:is_a|part_of*1..]->(parent:FunctionalClass|SemanticConcept)\nWITH p.Name AS protein, collect(DISTINCT parent.Name) AS ontologyGroups\nRETURN protein, ontologyGroups\nORDER BY protein",
+    "notes": "IMPORTANT PATTERN — when the user asks to classify proteins by ontology, parent groups, or categories, ALWAYS use a SINGLE Cypher query that handles all proteins at once (not one query per protein). Replace the IN list with the actual protein names from the user's request. toLower() both sides. The result gives each protein and its list of parent ontology groups. Do NOT plan multi-step lookups one protein at a time — one query returns everything.",
+    "tags": [
+      "classify",
+      "categorize",
+      "perform ontology categorization"
+    ]
+  },
+  {
+    "question": "[REFERENCE ONLY — SUPERSEDED, do not use for a general 'find ontological relationships/parents/categories for a list of nodes' request] Old Cypher-only approach to investigating ontological relations between/among a set of already-identified nodes up to N levels up the tree",
+    "cypher": "// STEP 1 — every seed's own ancestor closure, DIRECTED upward, up to N levels (2 here)\nMATCH (n:CellProcess) WHERE toLower(n.Name) IN [toLower('vasomotor reflex'), toLower('vasodilation'), toLower('skin blood flow'), toLower('microcirculation')]\nMATCH p = (n)-[:is_a|part_of*1..2]->(ancestor:CellProcess|FunctionalClass|SemanticConcept)\nWITH n, ancestor, min(length(p)) AS Level\n// STEP 2 — group by ancestor and report ALL of them, not only the ones shared by 2+ seeds\nWITH ancestor, collect({seed: n.Name, level: Level}) AS seedHits\nRETURN ancestor.Name AS Ancestor, labels(ancestor) AS AncestorLabels, size(seedHits) AS SeedCount, seedHits AS ConnectedSeedsAndLevels\nORDER BY SeedCount DESC, Ancestor",
+    "notes": "SUPERSEDED — kept for reference only, not for active use. The general 'find ontological relationships / parents / categories for a list of nodes' request is now handled by opening the app's own 'Ontology Analysis' dialog pre-loaded with the requested nodes (see the 'save_subgraph'-style render tool 'ontology_analysis' and the MANDATORY system-prompt section covering it) — a purpose-built interactive tree explorer, rather than trying to compute and report/render ontology structure via ad-hoc Cypher. Do not reach for this example for that kind of request; it is left here only in case a genuinely different, narrower future need for a raw Cypher ontology-relations query comes up. Historical design rationale below, for that reference-only case: this was a MANDATORY three-step decomposition for 'ontological relations up to N levels up' questions — do not collapse STEPS 1-2 into a single pairwise seed-to-seed path search, which silently misses real shared ancestors (see the depth-mismatch explanation below). STEP 1: for EVERY seed, independently collect its full ancestor set up to N levels using a DIRECTED pattern — `(n)-[:is_a|part_of*1..N]->(ancestor)`, arrow pointing FROM the specific/child node TO the general/parent node, matching the same directional convention already established elsewhere in this file (see 'MATCH (kinase)-[:is_a|part_of*1..]->(fc:FunctionalClass|SemanticConcept)'). Do NOT use an undirected pattern here — 'up the tree' means ancestors only; an undirected match also pulls in each seed's DESCENDANTS (children/grandchildren), which is a different, unrequested relationship and was a real bug in an earlier version of this example. STEP 2: group the per-seed ancestor results by the ancestor node itself and RETURN ALL of them, ordered by SeedCount descending — **do NOT filter this down to only ancestors with SeedCount >= 2 ('shared' ones)**, even though those are worth calling out as especially notable. A real production bug happened from filtering here: an earlier version of this query added `WHERE size(seedHits) >= 2` before the RETURN, so the chat report only ever mentioned the 2-3 shared ancestors and completely omitted every ancestor that belongs to just one seed — but the STEP 3 render query (below) always renders the FULL ancestor closure regardless of sharing, so the graph ended up showing far more nodes (e.g. 10) than the chat text had ever mentioned (e.g. 2), a confusing mismatch between what was reported and what was rendered. The chat summary should report the total count of ancestors found AND highlight which specific ones are shared by 2+ seeds (using the SeedCount/ConnectedSeedsAndLevels fields) — e.g. 'Found 10 ontology ancestors within 2 levels; 2 of them — cardiovascular function and blood vessel function — are shared by multiple input processes: ...' — not silently narrow the finding down to only the shared subset. Detecting which ancestors are shared (SeedCount >= 2 is how you compute that) works correctly even when the two seeds are at DIFFERENT depths from that shared ancestor (one seed 1 level below it, another 2 levels below it) or both at depth N (a combined seed-to-seed distance of up to 2N hops) — a single-query pairwise version that matches n directly to m within a combined N-hop budget systematically MISSES shared ancestors whenever the combined seed-to-seed distance exceeds N, because it only searches N hops between the two seeds directly rather than N hops from EACH seed independently. STEP 3 (VISUALIZATION — only when the user also asked to see/add this to the graph, per the normal never-auto-visualize rule) — use a COLLECT-THEN-CONNECT pattern, not a per-pair reconstruction: `MATCH (descendant:CellProcess) WHERE toLower(descendant.Name) IN [seed names] WITH collect(descendant) AS allDescendants MATCH (tempDesc:CellProcess)-[:is_a|part_of*1..2]->(ancestor:CellProcess|FunctionalClass|SemanticConcept) WHERE toLower(tempDesc.Name) IN [seed names] WITH allDescendants, collect(DISTINCT ancestor) AS allAncestors UNWIND allDescendants AS descendant UNWIND allAncestors AS ancestor MATCH p = (descendant)-[:is_a|part_of*1..2]-(ancestor) RETURN p`. This collects (1) all the original seeds, (2) the full, deduplicated UNION of every seed's ancestors up to N levels (same directed pattern and same 3-label set as STEP 1 — reusing it verbatim here, in the SAME query, structurally prevents the label-mismatch bug described below), then (3) for every seed×ancestor combination, matches whatever actual is_a/part_of path (if any) connects that specific pair, undirected this time since by this point both ends are already known-good specific nodes and you just want whatever edge(s) exist between them — cheap because both sides of the cartesian product are small, pre-narrowed sets, not an open-ended traversal. This single query naturally renders EVERYTHING relevant at once: shared ancestors AND their connecting edges to every seed that reaches them, AND any direct seed-to-seed ontology relationship (e.g. one seed being a direct is_a ancestor of another, which shows up automatically since a seed that qualifies as another seed's ancestor is already included in allAncestors) — with no need to enumerate specific (descendant, ancestor) pairs by hand. Prefer this pattern over hand-building an OR-chain of specific pairs for the render step: **a real production bug happened from hand-building per-pair conditions instead** — a render query built with one explicit OR-branch per (descendant, ancestor) pair also narrowed the ancestor's label down to just `CellProcess` (dropping FunctionalClass/SemanticConcept) purely out of habit matching the descendant's own label, and since one of the real ancestors wasn't labeled plain CellProcess, the query matched zero rows and silently added nothing to the graph, no error. The collect-then-connect pattern avoids this entire class of mistake structurally, since the ancestor's label set is written ONCE and is naturally the same value used to both discover and later match those nodes, with no separate re-typing step where it could drift. Report the full ancestor findings from STEP 1-2 in chat FIRST (total count, plus which specific ones are shared by 2+ seeds), then render with mode:'add' onto the existing graph (check the current-graph-state rules for add vs. replace) so the ontology structure actually appears on screen, not just in chat text. **CRITICAL — the `render` action's `cypher` field MUST be the STEP 3 collect-then-connect query, NEVER the STEP 1-2 discovery query reused as-is.** These two queries have fundamentally incompatible RETURN shapes: STEP 1-2's RETURN (`ancestor.Name AS SharedAncestor, labels(ancestor) AS AncestorLabels, seedHits AS ConnectedSeedsAndLevels`) returns only scalar strings and a list of maps — no actual Neo4j Node, Relationship, or Path object appears anywhere in that result, so the graph-rendering pipeline (which extracts nodes/edges by type-checking each returned value) can extract nothing meaningful from it — no edges, and at best a couple of accidental/stub nodes, never the real ontology structure. A real production bug happened from exactly this confusion: the SAME query used for the chat-text report (STEP 1-2) was reused verbatim as the `render` action's cypher, and the resulting graph only gained a couple of nodes with no real explanation for how any edges appeared — because that query cannot produce real edges at all. The two actions in a 'report then visualize' turn always need two DIFFERENT queries: a `cypher` action running STEP 1-2 (for the count/summary text), followed by a separate `render` action whose `cypher` field is the STEP 3 query (for the actual graph). Never assume the same query can serve both purposes just because it already answers the question conceptually — check whether its RETURN clause actually returns full graph elements (nodes/relationships/paths) before using it as a render query.",
+    "tags": []
+  },
+  {
+    "question": "Default node labels to search when user says 'proteins' (label search convention)",
+    "cypher": "MATCH (n:Protein|FunctionalClass|Complex) WHERE toLower(n.Name) CONTAINS 'kinase' RETURN n LIMIT 50",
+    "notes": "PERMANENT USER PREFERENCE — label search rule: when the user says 'proteins' (or 'protein' generically), search nodes with labels Protein, FunctionalClass, OR Complex UNLESS the user explicitly says 'only Protein nodes' or 'labeled Protein'. Rationale: FunctionalClass covers protein families and enzyme classes (e.g. 'protein kinase'), Complex covers multi-protein assemblies. A query for 'proteins involved in X' should use MATCH (n:Protein|FunctionalClass|Complex). Only use MATCH (n:Protein) alone when the user explicitly restricts to 'Protein nodes only'.",
+    "tags": []
+  },
+  {
+    "question": "Find ontology children for a given FunctionalClass node",
+    "cypher": "MATCH (parent:FunctionalClass) OPTIONAL MATCH (child)-[:is_a|part_of*]->(parent) RETURN parent, collect(DISTINCT child) AS children",
+    "notes": "This query returns all children of a given FunctionalClass node. Use it as example, when you need to do ontology expansion in cypher query",
+    "tags": []
+  },
+  {
+    "question": "What pushes leukemic blasts out of a differentiation-arrested state / activate blast cell differentiation",
+    "cypher": "MATCH (activator:Protein|SmallMol)-[r]->(process:CellProcess|Disease) MATCH (process)-[:is_a|part_of*0..]->(parent:CellProcess|Disease) WHERE r.Effect = 'positive' AND toLower(parent.Name) CONTAINS 'blast cell differentiation' WITH DISTINCT activator, r, process RETURN activator, r, process",
+    "notes": "GRAPH-FIRST SEMANTIC TRANSLATION — when you see any of these user phrases, ALWAYS query the knowledge graph (do NOT answer from general LLM knowledge): 'pushes leukemic blast out of differentiation-arrested state', 'releases differentiation block', 'overcomes differentiation arrest', 'restores differentiation', 'promotes blast differentiation', 'activates blast cell differentiation', 'what actually pushes a leukemic blast'. All these phrases mean the same graph pattern: a node with a POSITIVE/activating relation (r.Effect = 'positive' or 'up-regulates') targeting a process or protein associated with myeloid/blast cell differentiation. The 'differentiation-arrested state' is a biological descriptor for leukemic blast cells — it is NOT a node in the graph. Translate it to: blast cell + differentiation process + positive regulatory relation.",
+    "tags": []
+  },
+  {
+    "question": "How to find node connectivity",
+    "cypher": "MATCH (n)-[r]-(m) WHERE toLower(n.Name) = toLower('NodeName') RETURN count(r) as RelationCount, count(m) as NeighborCount",
+    "notes": "When user asks about connectivity of a node show results of this query.  If user lists several nodes in comma-separated format build a table for each input node name",
+    "tags": []
+  },
+  {
+    "question": "Look up several named entities at once instead of querying one name at a time",
+    "cypher": "WITH ['AKT1', 'RUNX1', 'KDM1A'] AS names\nUNWIND names AS name\nMATCH (n:Protein|FunctionalClass|Complex) WHERE toLower(n.Name) = toLower(name)\nRETURN n",
+    "notes": "Adapted from the Python Cypher-builder's UNWIND-based batch lookup (match_nodes_byprop/match_psobjs). Whenever the user gives a list of names/terms, build ONE query with WITH [...] AS names / UNWIND names AS name — never issue one MATCH per name. Replace the literal list with the user's actual terms.",
+    "tags": []
+  },
+  {
+    "question": "How many relations does each of several entities have (connectivity/degree for a batch)",
+    "cypher": "WITH ['AKT1', 'RUNX1'] AS names\nUNWIND names AS name\nMATCH (n:Protein|FunctionalClass|Complex) WHERE toLower(n.Name) = toLower(name)\nRETURN n.Name AS name, COUNT{(n)-[]-()} AS connectivity",
+    "notes": "Adapted from the Python Cypher-builder's get_nodes(with_connectivity=True) / node_connectivity helpers. COUNT{(n)-[]-()} is Neo4j's counting-subquery syntax — it is the correct and efficient way to get a node's total relation count. Combine it with UNWIND for a batch of names rather than running a separate query per entity.",
+    "tags": [
+      "degree",
+      "how connected",
+      "number of relations",
+      "connectivity for multiple entities"
+    ]
+  },
+  {
+    "question": "Get ontology children of a term, but only if it doesn't have too many (avoid flooding the result for very broad terms)",
+    "cypher": "MATCH (p:CellProcess {Name:'blast cell differentiation'})\nOPTIONAL MATCH (child)-[:is_a*]->(p)\nWITH p, collect(DISTINCT child) AS allChildren\nRETURN size(allChildren) AS childCount,\n  CASE WHEN size(allChildren) > 0 AND size(allChildren) <= 50 THEN allChildren ELSE null END AS children",
+    "notes": "Adapted from the Python Cypher-builder's get_childs(max_childs=...). Use OPTIONAL MATCH + collect(DISTINCT child) so the parent is still returned (with childCount 0) even if it has no children. Wrap the returned list in a CASE so a very broad/generic term returns null for 'children' instead of dumping hundreds of nodes — report childCount to the user either way and ask if they want the full list.",
+    "tags": []
+  },
+  {
+    "question": "Only keep relations backed by at least a minimum number of literature references ('well-supported', 'strong evidence', 'at least N papers')",
+    "cypher": "MATCH (a:Protein|FunctionalClass|Complex)-[r]->(b:Disease)\nWHERE toLower(b.Name) = toLower('acute myeloid leukemia')\n  AND coalesce(r.RelationNumberOfReferences, 0) >= 3\nRETURN a, r, b",
+    "notes": "Adapted from the Python Cypher-builder's add_relProps REFCOUNT handling. The reference-count property on relations is 'RelationNumberOfReferences' (not 'RefCount'). ALWAYS wrap it in coalesce(r.RelationNumberOfReferences, 0) before comparing — the property can be missing on some edges, and a bare r.RelationNumberOfReferences >= N silently drops those rows instead of treating them as 0.",
+    "tags": []
+  },
+  {
+    "question": "Include relations whose regulatory direction (Effect) was never annotated, alongside clearly positive/negative ones",
+    "cypher": "MATCH (a:Protein|FunctionalClass|Complex)-[r]->(b:CellProcess)\nWHERE toLower(b.Name) = toLower('myeloid cell differentiation')\n  AND (r.Effect IN ['positive', 'negative'] OR coalesce(r.Effect, '_') IN ['unknown', '_'])\nRETURN a, r, b",
+    "notes": "Adapted from the Python Cypher-builder's add_relProps EFFECT handling. r.Effect can be the literal string 'positive', 'negative', 'unknown', or simply missing/null — a plain r.Effect = 'unknown' check misses the null case. Use this coalesce pattern whenever the user asks to include regulators/relations 'even without a clear direction' or 'regardless of effect'.",
+    "tags": []
+  },
+  {
+    "question": "Restrict results to specific relation types, e.g. only direct physical interactions",
+    "cypher": "MATCH (a:Protein|FunctionalClass|Complex)-[r:Binding|DirectRegulation|ProtModification]-(b:Protein|FunctionalClass|Complex)\nWHERE toLower(a.Name) = toLower('AKT1') AND coalesce(r.RelationNumberOfReferences, 0) >= 2\nRETURN a, r, b",
+    "notes": "Adapted from the Python Cypher-builder's PHYSICAL_INTERACTIONS filtering (ppi method). Combine multiple relation types directly inside the relationship pattern with '|' (e.g. [r:Binding|DirectRegulation|ProtModification]) rather than matching all types and filtering afterward with type(r) IN [...] — it's simpler and lets Neo4j use the relationship-type index. Direct/physical relation types in this schema include Binding, DirectRegulation, ProtModification, PromoterBinding, ChemicalReaction.",
+    "tags": []
+  },
+  {
+    "question": "Expand a set of seed nodes but only keep the ones with at least N connections to a specific neighbor type ('entities connected to at least 2 diseases', etc.)",
+    "cypher": "MATCH (s:Protein|FunctionalClass|Complex)-[r]-(n:Disease)\nWHERE toLower(s.Name) IN [toLower('AKT1'), toLower('RUNX1'), toLower('KDM1A')]\nWITH s, count(DISTINCT n) AS diseaseCount, collect({rel: r, neighbor: n}) AS connections\nWHERE diseaseCount >= 2\nUNWIND connections AS conn\nRETURN s, conn.rel AS r, conn.neighbor AS n",
+    "notes": "Adapted from the Python Cypher-builder's expand_with_cutoff. This is NOT a simple one-hop MATCH — it aggregates first (WITH s, count(DISTINCT n) AS ... ) to filter the SEED nodes by how many qualifying neighbors they have, then UNWINDs back out to return full edges only for seeds that passed the threshold. Use this pattern whenever the user's filter is about a MINIMUM COUNT of connections, not just their existence.",
+    "tags": [
+      "at least N",
+      "minimum connections",
+      "connected to multiple"
+    ]
+  },
+  {
+    "question": "Find how two specific groups of entities are connected, regardless of which side is the source/regulator in the stored relation",
+    "cypher": "MATCH (a:Protein|FunctionalClass|Complex) WHERE toLower(a.Name) IN [toLower('AKT1'), toLower('MTOR')]\nMATCH (b:Disease) WHERE toLower(b.Name) IN [toLower('acute myeloid leukemia'), toLower('breast cancer')]\nMATCH (a)-[r]-(b)\nRETURN startNode(r) AS Regulator, r AS Relation, endNode(r) AS Target",
+    "notes": "Adapted from the Python Cypher-builder's connect/connect_objs. When you don't know (or the user doesn't care) which side is upstream, match undirected (a)-[r]-(b) so no edges are missed, then recover the TRUE stored direction in the RETURN via startNode(r)/endNode(r) — do not assume direction from the order the node variables appear in the query.",
+    "tags": [
+      "how are these connected",
+      "relationship between groups",
+      "find relations between"
+    ]
+  },
+  {
+    "question": "Find entities that connect to BOTH of two given entities (shared regulators/targets, common neighbors)",
+    "cypher": "MATCH (d1:SmallMol) WHERE toLower(d1.Name) = toLower('imatinib')\nMATCH (d2:SmallMol) WHERE toLower(d2.Name) = toLower('dasatinib')\nMATCH (d1)-[r1]->(common:Protein|FunctionalClass|Complex)\nMATCH (d2)-[r2]->(common)\nWITH DISTINCT common, r1, d1, r2, d2\nRETURN d1, r1, common, r2, d2",
+    "notes": "Adapted from the Python Cypher-builder's common_neighbors. General pattern for 'what do A and B have in common': match each side to the SAME 'common' variable in two separate MATCH clauses, then WITH DISTINCT before RETURN to collapse duplicate paths. Works for any pair of node types/labels — swap in whatever entities and relation directions the user asked about.",
+    "tags": [
+      "common regulators",
+      "shared targets",
+      "both",
+      "activate both",
+      "regulate both",
+      "inhibit both",
+      "in common",
+      "intersection",
+      "common activators",
+      "common inhibitors"
+    ]
+  },
+  {
+    "question": "Awareness: some relation properties store the literal string '_' as a null/placeholder value instead of an actual null",
+    "cypher": "MATCH (a)-[r]->(b)\nWHERE r.Mechanism IS NOT NULL AND r.Mechanism <> '_' AND r.Mechanism <> ''\nRETURN a, r, b",
+    "notes": "Adapted from the Python Cypher/Postgres integration layer, which explicitly uses '_' as a placeholder for missing values on optional relation properties (e.g. Effect, Mechanism, ChangeType, BiomarkerType) — a leftover convention from how relations get merged. A bare 'r.Mechanism IS NOT NULL' check does NOT exclude these placeholder rows. Whenever filtering on an optional relation property, also exclude the literal '_' (and usually '') alongside the NULL check.",
+    "tags": []
+  },
+  {
+    "question": "How to find diseases genetically linked to input protein",
+    "cypher": "MATCH (source:Protein|FunctionalClass|Complex {Name:'NEXMIF'})-[relationship:GeneticChange]-(target:Disease|ClinicalParameter) \nRETURN source, relationship, target\n\nUNION\n\nMATCH (target:GeneticVariant)-[relationship:GeneticChange]-(source:Protein|FunctionalClass|Complex {Name:'NEXMIF'})\nRETURN source, relationship, target\n\nUNION\n\nMATCH (source:GeneticVariant)-[relationship]-(target:Disease|ClinicalParameter)\nWHERE (source)-[:GeneticChange]-(:Protein|FunctionalClass|Complex {Name:'NEXMIF'})\nRETURN source, relationship, target",
+    "notes": "MANDATORY — reproduce this EXACT 3-branch UNION structure VERBATIM for ANY 'X genetically linked to protein Y' question, no matter what X is (Disease, ClinicalParameter, CellProcess, or any other label) — only substitute the protein name and the target label(s) in all three branches. Do NOT consolidate, simplify, or 'optimize' the three branches into fewer MATCH clauses — they are NOT redundant with each other, each captures a genuinely different genetic-linkage path: (1) the protein directly linked to the target via GeneticChange; (2) a GeneticVariant OF the protein, returned AS the target itself — do not chain further through it; (3) a GeneticVariant that bridges to the target via ANY relation type, with the protein-link verified separately via a WHERE pattern-predicate (not by chaining a second MATCH through the variant in the same clause). A common mistake is merging branches 2 and 3 into a single two-hop MATCH through the variant — this silently drops all rows where the variant itself is the answer (branch 2) and changes branch 3's semantics. Keep all three MATCH...RETURN...UNION blocks separate and intact.",
+    "tags": [
+      "genetically linked",
+      "genetic links",
+      "genetic variant",
+      "gene variant",
+      "mutation linked",
+      "GeneticVariant",
+      "GeneticChange",
+      "diseases genetically linked",
+      "cell processes genetically linked",
+      "clinical parameters genetically linked"
+    ]
+  },
+  {
+    "question": "Connect a set of already-identified entities to a seed by the shortest path if possible, without dropping any entity that only connects indirectly",
+    "cypher": "MATCH (brca1:Protein|FunctionalClass|Complex {Name:'BRCA1'})\nMATCH (cp:CellProcess)\nWHERE EXISTS { (brca1)-[:GeneticChange]-(cp) }\n   OR EXISTS { (brca1)-[:GeneticChange]-(:GeneticVariant)-[]-(cp) }\nOPTIONAL MATCH (brca1)-[direct:GeneticChange]-(cp)\nWITH brca1, cp, direct\nOPTIONAL MATCH (brca1)-[:GeneticChange]-(gv:GeneticVariant)-[indirect]-(cp)\n  WHERE direct IS NULL\nRETURN brca1, cp, coalesce(direct, indirect) AS r, gv, (direct IS NULL) AS viaVariant",
+    "notes": "MANDATORY PATTERN for 'connect A to B in one step/directly if possible' requests about a set that was already established by a broader query (e.g. 'the 27 cell processes genetically linked to BRCA1'). 'If possible' is a PREFERENCE about how to render the connection, never a filter that removes entities — the WHERE EXISTS clause keeps every entity that qualifies EITHER way (direct or via a bridge node), so nothing from the original result set is silently dropped. Use OPTIONAL MATCH for the direct relationship first, then OPTIONAL MATCH the indirect (bridge-node) relationship ONLY for rows where no direct one was found (WHERE direct IS NULL) — coalesce() then picks whichever one actually exists. The 'viaVariant' flag tells you (and can tell the user) which entities needed the longer path. Do NOT replace this with a plain single-relationship MATCH — that only keeps the direct subset and silently loses everything reachable only through the bridge node, which is the most common mistake here. If the user ALSO insists the bridge node type must never appear in the visualization at all, that is incompatible with keeping indirectly-connected entities — explain the tradeoff instead of silently dropping them.",
+    "tags": [
+      "one step if possible",
+      "connect directly if possible",
+      "shortest path if possible",
+      "prefer direct connection",
+      "collapse path",
+      "do not lose entities",
+      "hide intermediate node"
+    ]
+  },
+  {
+    "question": "Match relations by a list of known RelationID values (e.g. RelationIDs from the Current Graph View State edge list)",
+    "cypher": "MATCH ()-[r]->()\nWHERE r.RelationID IS NOT NULL\nWITH r,\n     CASE WHEN apoc.meta.cypher.type(r.RelationID) CONTAINS 'LIST'\n          THEN [x IN r.RelationID | toString(x)]\n          ELSE [toString(r.RelationID)]\n     END AS relIdList\nWHERE ANY(rid IN relIdList WHERE rid IN ['12345', '-9007659472309382576'])\nRETURN r.RelationID AS relationId, startNode(r).Name AS regulator, endNode(r).Name AS target, type(r) AS relType",
+    "notes": "MANDATORY whenever matching relations by RelationID — e.g. from the Current Graph View State edge list, or any list of RelationIDs collected earlier in the conversation. RelationID is EITHER a scalar STRING or a LIST of strings — never a number. On MERGED relations (see 'Merge clones' / 'Merge Similar Relations') it becomes a list, one entry per original relation that got merged. A plain `WHERE r.RelationID IN ['12345', ...]` FAILS SILENTLY (0 rows, no error) for any relation where RelationID is a list, because Cypher's IN checks whether the whole list equals one of the given scalars, never whether it CONTAINS one of them. This app's Neo4j has the APOC plugin installed, so use `apoc.meta.cypher.type(value)` to detect the actual type directly (it returns a type name like 'STRING' or 'LIST OF STRING' and never throws, unlike calling a scalar function such as toString()/toInteger() on a list, which does throw) — check CONTAINS 'LIST' rather than an exact string match, since APOC's list-type naming can vary slightly by element type/version. Always build the comparison list as STRINGS: RelationIDs are large 64-bit values (e.g. -9007659472309382576) that must be carried as text end-to-end, never round-tripped through a JavaScript/JSON number, which loses precision above 2^53.",
+    "tags": [
+      "RelationID",
+      "match by RelationID",
+      "relation id list",
+      "0 results",
+      "no results found",
+      "query returned nothing",
+      "apoc"
+    ]
+  },
+  {
+    "question": "Find nodes by name",
+    "cypher": "WITH $batch AS rows\\n\n              UNWIND rows AS row\\n\n              MATCH (n)\n              WHERE toLower(n.Name) = toLower(row) OR toLower(row) IN [x IN n.Alias | toLower(x)]\n              RETURN n AS hit\nUNION\nMATCH (n) \nWHERE toLower(n.Name) CONTAINS 'cancer' \n   OR any(alias IN n.Alias WHERE toLower(alias) CONTAINS 'cancer') \nRETURN n AS hit",
+    "notes": "use batch parameter to input a list of names.  Query should be executed in multithread mode with batch size = 10.  Split input list into chunks for multithread retrieval.  Second query can be used as fallback if exact match found nothing",
+    "tags": [
+      "search nodes",
+      "find entities",
+      "lookup concepts"
+    ]
+  },
+  {
+    "question": "Find  cancer-related anatomical concepts with keywords",
+    "cypher": "MATCH (n:CellType|CellLineName|Tissue|Organ|CellObject|SemanticConcept) WHERE toLower(n.Name) CONTAINS 'cancer' OR toLower(n.Name) CONTAINS 'tumor' OR toLower(n.Name) CONTAINS 'carcinoma' OR toLower(n.Name) CONTAINS 'sarcoma' OR toLower(n.Name) CONTAINS 'neoplasm' OR toLower(n.Name) CONTAINS 'malignancy' OR toLower(n.Name) CONTAINS 'oncology' OR toLower(n.Name) CONTAINS 'metastasis' OR toLower(n.Name) CONTAINS 'leukemia' OR toLower(n.Name) CONTAINS 'lymphoma' OR any(alias IN n.Alias WHERE toLower(alias) CONTAINS 'cancer') OR any(alias IN n.Alias WHERE toLower(alias) CONTAINS 'tumor') OR any(alias IN n.Alias WHERE toLower(alias) CONTAINS 'carcinoma') OR any(alias IN n.Alias WHERE toLower(alias) CONTAINS 'sarcoma') OR any(alias IN n.Alias WHERE toLower(alias) CONTAINS 'neoplasm') OR any(alias IN n.Alias WHERE toLower(alias) CONTAINS 'malignancy') OR any(alias IN n.Alias WHERE toLower(alias) CONTAINS 'oncology') OR any(alias IN n.Alias WHERE toLower(alias) CONTAINS 'metastasis') OR any(alias IN n.Alias WHERE toLower(alias) CONTAINS 'leukemia') OR any(alias IN n.Alias WHERE toLower(alias) CONTAINS 'lymphoma') RETURN DISTINCT n.Name AS AnatomicalConceptName, labels(n)[0] AS Label ORDER BY Label, AnatomicalConceptName",
+    "notes": "This query is example of node labels list used to find anatomical concepts.  SemanticConcept is the only ambiguous label that may contain not only anatomical  terms but disease and cell process related concepts.  Use discretion when including SemanticConcept into the search for anatomical concepts.   Only if a search keyword itself implies anatomical name SemanticConcept can be included.  All other labels CellType|CellLineName|Tissue|Organ|CellObject unambiguously define anatomical concepts.",
+    "tags": [
+      "anatomical concepts; anatomy; cells; organ",
+      "tissue"
+    ]
+  },
+  {
+    "question": "Find family members of BCL2-family",
+    "cypher": "WITH 'BCL-2 family' as search_term\nMATCH (n:FunctionalClass|Protein|Complex)\nWHERE toLower(n.Name) = toLower(search_term) OR toLower(search_term) IN [x IN n.Alias | toLower(x)]\nOPTIONAL MATCH (child)-[:is_a|part_of*]->(n)\nRETURN n AS parent, collect(DISTINCT child) AS children",
+    "notes": "Use this query as example when user asks to find members of the family, ontology children or proteins that belong to BCL-2 family",
+    "tags": [
+      "ontology",
+      "family member",
+      "family members"
+    ]
+  },
+  {
+    "question": "Create NodeID for nodes without NodeID property",
+    "cypher": "MATCH (n) WHERE n.NodeID IS NULL AND n.URN IS NOT NULL\nCALL (n) {\n  WITH n, apoc.util.md5([n.URN]) AS h\n  WITH n, h, '0123456789abcdef' AS d\n  WITH n, [s IN [substring(h,0,8), substring(h,8,8), substring(h,16,8), substring(h,24,8)] | reduce(v = 0, c IN split(s,'') | v*16 + size(split(d, c)[0]))] AS w\n  WITH n, apoc.bitwise.op(w[0],'^',w[2]) AS t, apoc.bitwise.op(w[1],'^',w[3]) AS l\n  SET n.NodeID = CASE WHEN t >= 2147483648 THEN -((t-2147483648)*4294967296 + l) ELSE t*4294967296 + l END\n} IN TRANSACTIONS OF 10000 ROWS",
+    "notes": "Example of how to set new property to nodes and how to create NodeID using hash function implementation using APOC",
+    "tags": [
+      "NodeID",
+      "APOC"
+    ]
+  }
+]
