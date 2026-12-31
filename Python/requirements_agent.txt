@@ -1,0 +1,58 @@
+# Graph Explorer — Agentic AI Python dependencies
+# Install with:  pip install -r requirements_agent.txt
+
+# FastAPI web framework
+fastapi>=0.111.0
+uvicorn>=0.29.0
+
+# Anthropic Claude SDK (default LLM)
+anthropic>=0.28.0
+
+# OpenAI-compatible SDK — used for Gemini and any other OpenAI-compatible endpoint
+openai>=1.30.0
+
+# Neo4j Python driver (for Cypher execution inside the agent service)
+neo4j>=5.20.0
+
+# Graph/ResnetGraph runtime dependencies required at import time
+networkx>=3.0.0
+pandas>=2.0.0
+openpyxl>=3.1.0
+xlsxwriter>=3.1.0
+matplotlib>=3.8.0
+plotly>=5.0.0
+colorcet>=3.0.0
+datashader>=0.16.0
+rdfpandas>=1.1.7
+lxml>=4.9.0
+titlecase>=2.4.1
+
+# neo4j-graphrag — official Neo4j GenAI toolkit (Text2Cypher, GraphRAG)
+neo4j-graphrag>=0.6.0
+
+# LangGraph — stateful multi-step agent workflows
+langgraph>=0.1.0
+
+# PostgreSQL driver (for fetching references from the Postgres backend)
+psycopg2-binary>=2.9.9
+
+# Utility
+python-multipart>=0.0.9   # for FastAPI form uploads (library file imports)
+debugpy>=1.8.0            # optional: enables VS Code attach debugging for the spawned agent process
+
+# Used by the Import RNEF / Curate / Refresh Reference count runners (ResnetGraph subset)
+requests>=2.31.0
+scipy>=1.11.0
+numpy>=1.26.0
+
+# Imported at module level by ResnetGraph/ElsevierAPI/utils/utils.py (every runner and the agent service import it)
+psutil>=5.9.0
+certifi>=2023.0.0
+urllib3>=2.0.0
+
+# Text2graph "Find entities" (ResnetGraph/.../MedscanAPI/medscan.py)
+textblob>=0.17.1
+
+# Import RNEF / rnef_to_json (XML hardened against XXE)
+defusedxml>=0.7.1
+pypdf>=6.0.0
