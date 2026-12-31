@@ -402,5 +402,14 @@
       "family member",
       "family members"
     ]
+  },
+  {
+    "question": "Create NodeID for nodes without NodeID property",
+    "cypher": "MATCH (n) WHERE n.NodeID IS NULL AND n.URN IS NOT NULL\nCALL (n) {\n  WITH n, apoc.util.md5([n.URN]) AS h\n  WITH n, h, '0123456789abcdef' AS d\n  WITH n, [s IN [substring(h,0,8), substring(h,8,8), substring(h,16,8), substring(h,24,8)] | reduce(v = 0, c IN split(s,'') | v*16 + size(split(d, c)[0]))] AS w\n  WITH n, apoc.bitwise.op(w[0],'^',w[2]) AS t, apoc.bitwise.op(w[1],'^',w[3]) AS l\n  SET n.NodeID = CASE WHEN t >= 2147483648 THEN -((t-2147483648)*4294967296 + l) ELSE t*4294967296 + l END\n} IN TRANSACTIONS OF 10000 ROWS",
+    "notes": "Example of how to set new property to nodes and how to create NodeID using hash function implementation using APOC",
+    "tags": [
+      "NodeID",
+      "APOC"
+    ]
   }
 ]
