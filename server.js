@@ -347,16 +347,19 @@ function invalidateAllNeo4jConns() {
 }
 
 // ─── RNEF conversion ──────────────────────────────────────────────────────────
-// Path to rnef_to_json.py — defaults to same directory as server.js.
+// All Python code (agent service, runners, converters) and the ResnetGraph library live in the
+// Python/ folder next to server.js.
+const PYTHON_DIR = path.join(__dirname, 'Python');
+// Path to rnef_to_json.py — defaults to the Python/ folder.
 // Override with RNEF_SCRIPT env var if placed elsewhere.
-const RNEF_SCRIPT = process.env.RNEF_SCRIPT || path.join(__dirname, 'rnef_to_json.py');
+const RNEF_SCRIPT = process.env.RNEF_SCRIPT || path.join(PYTHON_DIR, 'rnef_to_json.py');
 // rnef_index.py — lightweight metadata-only extraction for the Pathway
 // Collection Search feature (indexing); a separate script from RNEF_SCRIPT
 // above, which builds the full render-ready graph JSON for a single pathway
 // opened in the graph viewer. Walks an entire directory in one process
 // (parallelized internally across CPU cores) rather than being invoked once
 // per file, since a real collection can be tens of GB across 500+ files.
-const RNEF_INDEX_SCRIPT = process.env.RNEF_INDEX_SCRIPT || path.join(__dirname, 'rnef_index.py');
+const RNEF_INDEX_SCRIPT = process.env.RNEF_INDEX_SCRIPT || path.join(PYTHON_DIR, 'rnef_index.py');
 const PYTHON_CMD  = process.env.PYTHON_CMD  || (() => {
   // Auto-detect: try py first (Windows Launcher), then python3, then python
   const { execFileSync } = require('child_process');
@@ -3590,6 +3593,26 @@ app.post('/api/references/update', dbLimiter, authMiddleware, async (req, res) =
 });
 
 // ─── Neo4j node property update (curation) ───────────────────────────────────
+// The edit dialogs send every value as text. A property that already exists keeps its type (NodeID, RelationID, counts ... are integers,
+// scores are floats): a NodeID saved as text would never be matched again by the relation writes.
+async function _keepPropertyTypes(session, matchClause, elementId, properties) {
+  const old = await session.run(`${matchClause} RETURN properties(x) AS p`, { eid: elementId });
+  const cur = old.records.length ? old.records[0].get('p') : {};
+  const out = {};
+  for (const [k, v] of Object.entries(properties || {})) {
+    const o = cur[k];
+    if (typeof v === 'string' && o !== undefined && o !== null) {
+      const t = v.trim();
+      if (neo4j.isInt(o)) { if (/^-?\d+$/.test(t)) { out[k] = neo4j.int(t); continue; } }
+      else if (typeof o === 'number') { if (t !== '' && !isNaN(Number(t))) { out[k] = Number(t); continue; } }
+      else if (typeof o === 'boolean') { if (/^(true|false)$/i.test(t)) { out[k] = t.toLowerCase() === 'true'; continue; } }
+      else if (Array.isArray(o)) { out[k] = t === '' ? [] : t.split(';').map(x => x.trim()).filter(Boolean).map(x => (o.length && neo4j.isInt(o[0]) && /^-?\d+$/.test(x)) ? neo4j.int(x) : x); continue; }
+    }
+    out[k] = v;
+  }
+  return out;
+}
+
 app.post('/api/graph/update-node', dbLimiter, authMiddleware, async (req, res) => {
   const { elementId, properties } = req.body || {};
   if (!elementId || typeof properties !== 'object') {
@@ -3598,9 +3621,10 @@ app.post('/api/graph/update-node', dbLimiter, authMiddleware, async (req, res) =
   const session = req.neo4j.driver.session({ database: req.neo4j.database });
   try {
     const username = req.user && req.user.username ? req.user.username : 'unknown';
+    const typed = await _keepPropertyTypes(session, 'MATCH (x) WHERE elementId(x) = $eid', elementId, properties);
     await session.run(
       'MATCH (n) WHERE elementId(n) = $eid SET n += $props, n.updatedAt = timestamp(), n.updatedBy = $username',
-      { eid: elementId, props: properties, username }
+      { eid: elementId, props: typed, username }
     );
     res.json({ ok: true });
   } catch (err) {
@@ -3620,9 +3644,10 @@ app.post('/api/graph/update-relation', dbLimiter, authMiddleware, async (req, re
   const session = req.neo4j.driver.session({ database: req.neo4j.database });
   try {
     const username = req.user && req.user.username ? req.user.username : 'unknown';
+    const typed = await _keepPropertyTypes(session, 'MATCH ()-[x]->() WHERE elementId(x) = $eid', elementId, properties);
     await session.run(
       'MATCH ()-[r]->() WHERE elementId(r) = $eid SET r += $props, r.updatedAt = timestamp(), r.updatedBy = $username',
-      { eid: elementId, props: properties, username }
+      { eid: elementId, props: typed, username }
     );
     res.json({ ok: true });
   } catch (err) {
@@ -5001,7 +5026,7 @@ const AGENT_PORT     = parseInt(process.env.AGENT_PORT || '3001', 10);
 // or antivirus-scanned machine, so a short fixed limit killed it mid-import and restarted it
 // forever. Override with AGENT_STARTUP_TIMEOUT_S.
 const AGENT_STARTUP_TIMEOUT_S = Math.max(30, parseInt(process.env.AGENT_STARTUP_TIMEOUT_S || '180', 10) || 180);
-const AGENT_SCRIPT   = path.join(__dirname, 'agent_service.py');
+const AGENT_SCRIPT   = path.join(PYTHON_DIR, 'agent_service.py');
 const AGENT_AUTOSTART = !/^(0|false|no)$/i.test(
   String(process.env.AGENT_AUTOSTART || '1').trim()
 );
@@ -5332,7 +5357,7 @@ app.all('/api/agent/*', dbLimiter, authMiddleware, async (req, res) => {
   }
 
   // ScienceDirect: the user's own Elsevier API key is added here (never taken from the browser)
-  if (req.body && (agentPath.startsWith('/relation-articles') || agentPath.startsWith('/relation-methods'))) {
+  if (req.body && (agentPath.startsWith('/relation-articles') || agentPath.startsWith('/relation-methods') || agentPath.startsWith('/article-reference'))) {
     req.body.sd_api_key = _getSdKeyForUser(req.user.username);
     req.body.sd_inst_token = _getSdTokenForUser(req.user.username);
   }
@@ -6152,7 +6177,7 @@ function _computeUniqueRef(ref, uniqueIdBigInt) {
 //   3. runs rnef_import_runner.py, which calls import_rnef inside a Tee so the
 //      runtime messages go both to stdout (streamed to the dialog) and a log file;
 //   4. serves that log file so the user can open it when the run is over.
-const RNEF_IMPORT_RUNNER   = process.env.RNEF_IMPORT_RUNNER || path.join(__dirname, 'rnef_import_runner.py');
+const RNEF_IMPORT_RUNNER   = process.env.RNEF_IMPORT_RUNNER || path.join(PYTHON_DIR, 'rnef_import_runner.py');
 // All run logs live under logs/: logs/import_logs (Import RNEF) and logs/curation_logs (Curate).
 const LOGS_DIR             = path.join(__dirname, 'logs');
 const RNEF_IMPORT_LOG_DIR  = path.join(LOGS_DIR, 'import_logs');
@@ -6411,9 +6436,9 @@ function _sheetPath(outDir, sname) {
   const full = path.resolve(base, name + '.json');
   return full.startsWith(base + path.sep) ? full : null;
 }
-const RANKING_RUNNER      = process.env.RANKING_RUNNER || path.join(__dirname, 'ranking_runner.py');
+const RANKING_RUNNER      = process.env.RANKING_RUNNER || path.join(PYTHON_DIR, 'ranking_runner.py');
 const RANKING_CONFIG_FILE = process.env.RANKING_TARGETS_CONFIG ||
-  path.join(__dirname, 'ResnetGraph', 'ElsevierAPI', 'api', 'ResnetAPI', 'targets_config.json');
+  path.join(PYTHON_DIR, 'ResnetGraph', 'ElsevierAPI', 'api', 'ResnetAPI', 'targets_config.json');
 const RANKING_LOG_DIR     = path.join(LOGS_DIR, 'ranking_logs');
 // every successful run is kept: ranking_results/<user>_<targets>_<timestamp>/ with result.json, ranking.xlsx, graph.json, meta.json
 const RANKING_RESULTS_DIR = path.join(__dirname, 'ranking_results');
@@ -6729,7 +6754,7 @@ function _ensurePages(job, sname) {
   if (!fs.existsSync(path.join(job.outDir, 'sheets', sname + '.json')) && !fs.existsSync(path.join(pdir, 'index.json'))) return Promise.resolve(null);
   if (!_paginating.has(pdir)) {
     _paginating.set(pdir, new Promise((resolve) => {
-      const child = spawn(PYTHON_CMD, ['-u', path.join(__dirname, 'ranking_paginate.py'), job.outDir, sname], { cwd: __dirname, env: _rankingEnv() });
+      const child = spawn(PYTHON_CMD, ['-u', path.join(PYTHON_DIR, 'ranking_paginate.py'), job.outDir, sname], { cwd: __dirname, env: _rankingEnv() });
       child.on('error', () => { _paginating.delete(pdir); resolve(null); });
       child.on('close', (code) => { _paginating.delete(pdir); resolve(code === 0 && ready() ? pdir : null); });
     }));
@@ -7076,7 +7101,7 @@ app.get('/api/ranking/indications/cell', dbLimiter, authMiddleware, async (req, 
 // Step names are inferred from the script's own "//STEP n. title" comments, so editing the
 // script is enough — nothing is hardcoded here. Admin only (bulk write to the shared DBs);
 // uses the caller's own Neo4j/Postgres connections.
-const GRAPH_CURATOR_FILE = path.join(__dirname, 'ResnetGraph', 'scripts', 'Neo4j', 'GraphCurator.cypher');
+const GRAPH_CURATOR_FILE = path.join(PYTHON_DIR, 'ResnetGraph', 'scripts', 'Neo4j', 'GraphCurator.cypher');
 const PG_COUNTS_STEP = { id: 'pg-counts', num: 0, short: 'Postgres counts', name: 'Update RelationNumberOfReferences and RelationNumberOfSentences from Postgres (Database -> Update relations also copies the other relation properties)', label: '' };
 // Second row of Database -> Refresh Reference count (not part of Database -> Curate): relations that are only in Neo4j and were
 // merged by GraphCurator got list-valued counts, which are replaced by the sum of the list. Runs after the Postgres update so
@@ -7097,7 +7122,7 @@ RETURN 'relations converted' AS merge_type, committedOperations AS mergedCount, 
 };
 const _userCurateJobs = new Map();   // username -> job
 const CURATE_MAX_MSGS = 5000;
-const CURATION_RUNNER = process.env.CURATION_RUNNER || path.join(__dirname, 'curation_runner.py');
+const CURATION_RUNNER = process.env.CURATION_RUNNER || path.join(PYTHON_DIR, 'curation_runner.py');
 
 function _loadCuratorSteps() {
   const text = fs.readFileSync(GRAPH_CURATOR_FILE, 'utf8').replace(/\r\n?/g, '\n');
@@ -7566,7 +7591,7 @@ app.get('/api/curate/progress', dbLimiter, authMiddleware, (req, res) => {
 // Admin only (writes node attributes to Postgres). The relation-type list comes from the cached database schema
 // (same cache as Database -> Reload schema), without the ontological relations. The work is done by
 // neo4j_nx.node_citation_count() through node_citation_runner.py, started like curation_runner.py.
-const NODE_CITATION_RUNNER = path.join(__dirname, 'node_citation_runner.py');
+const NODE_CITATION_RUNNER = path.join(PYTHON_DIR, 'node_citation_runner.py');
 const NODE_CITATION_SKIP = new Set(['is_a', 'part_of', 'derivative_of']);
 const _userNodeCitationJobs = new Map();   // username -> job
 const NODE_CITATION_LOG_DIR = path.join(LOGS_DIR, 'node_citation_logs');   // one log file per run, like logs/curation_logs
@@ -7679,7 +7704,7 @@ app.get('/api/node-citation/progress', dbLimiter, authMiddleware, (req, res) => 
 // ─── Database → Relation citation enrichment ─────────────────────────────────────────
 // Admin only (writes the CitationEnrichement property of relations to Neo4j). The relation-type list is the same as in Node citation count.
 // The work is done by neo4j_nx.relation_citation_enrichment() through relation_citation_runner.py, started like node_citation_runner.py.
-const RELATION_CITATION_RUNNER = path.join(__dirname, 'relation_citation_runner.py');
+const RELATION_CITATION_RUNNER = path.join(PYTHON_DIR, 'relation_citation_runner.py');
 const RELATION_CITATION_SKIP = new Set(['is_a', 'part_of', 'derivative_of']);
 const _userRelationCitationJobs = new Map();   // username -> job
 const RELATION_CITATION_LOG_DIR = path.join(LOGS_DIR, 'relation_citation_logs');   // one log file per run, like logs/curation_logs
@@ -7839,7 +7864,7 @@ app.get('/api/relation-citation/progress', dbLimiter, authMiddleware, (req, res)
 // ─── Database → Relation confidence ─────────────────────────────────────────
 // Admin only (writes the "Assertion confidence" property of relations to Neo4j). The relation-type list is the same as in Node citation count.
 // The work is done by neo4j_nx.relation_confidence() through relation_confidence_runner.py, started like node_citation_runner.py.
-const RELATION_CONFIDENCE_RUNNER = path.join(__dirname, 'relation_confidence_runner.py');
+const RELATION_CONFIDENCE_RUNNER = path.join(PYTHON_DIR, 'relation_confidence_runner.py');
 const RELATION_CONFIDENCE_SKIP = new Set(['is_a', 'part_of', 'derivative_of']);
 const _userRelationConfidenceJobs = new Map();   // username -> job
 const RELATION_CONFIDENCE_LOG_DIR = path.join(LOGS_DIR, 'relation_confidence_logs');   // one log file per run, like logs/curation_logs
@@ -8001,6 +8026,19 @@ app.get('/api/schema/relation-properties', dbLimiter, authMiddleware, async (req
   finally { await session.close(); }
 });
 
+// GET /api/schema/node-properties?label=Protein  — property keys used on nodes of that label (the first 2000 nodes are sampled: fast on a big database)
+app.get('/api/schema/node-properties', dbLimiter, authMiddleware, async (req, res) => {
+  const label = String(req.query.label || '');
+  if (label && !isSafeSchemaIdent(label)) return res.status(400).json({ error: 'Unsafe label' });
+  const session = req.neo4j.driver.session({ database: req.neo4j.database, defaultAccessMode: neo4j.session.READ });
+  try {
+    const r = await session.run(
+      `MATCH (n${label ? ':' + quoteCypherIdent(label) : ''}) WITH n LIMIT 2000 UNWIND keys(n) AS key RETURN DISTINCT key ORDER BY key LIMIT 300`);
+    res.json({ properties: r.records.map(rec => rec.get('key')) });
+  } catch(e) { res.status(500).json({ error: safeError(e) }); }
+  finally { await session.close(); }
+});
+
 // POST /api/curation/calculate-relation-id  — deterministic hash for live preview
 //
 // Always returns the computed hash, full stop -- RelationID is a
@@ -8157,17 +8195,20 @@ app.post('/api/curation/write-relation', dbLimiter, authMiddleware, async (req, 
         );
         const validCols = new Set(colRes.rows.map(r => r.column_name));
 
+        // The writes are batched: one DELETE for all the deleted references, one SELECT for the duplicates and multi-row INSERTs
+        // (a relation can have hundreds of references: one round trip per reference was what made the save slow).
+        const deleteIds = [];
+        const inserts = [];                       // { uid, uref, cols, vals }
         for (const ref of references) {
           if (!ref) continue;
 
           // Delete
           if (ref._deleted) {
-            if (ref.unique_id)
-              await client.query(`DELETE FROM ${req.pg.schema}.reference WHERE unique_id = $1`, [ref.unique_id]);
+            if (ref.unique_id) deleteIds.push(String(ref.unique_id));
             continue;
           }
 
-          // Collect writable columns — exclude computed/key columns added explicitly below
+          // Collect writable columns - exclude computed/key columns added explicitly below
           const cols = Object.keys(ref).filter(k =>
             !k.startsWith('_') &&
             k !== 'unique_id' && k !== 'unique_ref' && k !== 'id' &&
@@ -8177,35 +8218,50 @@ app.post('/api/curation/write-relation', dbLimiter, authMiddleware, async (req, 
           if (!cols.length) continue;
 
           if (ref.unique_id && !relIdChanged) {
-            // RelationID unchanged — update the existing row in place
+            // RelationID unchanged - update the existing row in place (edited references: few)
             const setParts = cols.map((c, i) => `"${c}" = $${i + 2}`).join(', ');
             await client.query(
               `UPDATE ${req.pg.schema}.reference SET ${setParts} WHERE unique_id = $1`,
               [ref.unique_id, ...cols.map(k => ref[k])]
             );
           } else {
-            // New row or RelationID changed — compute unique_id / unique_ref and INSERT.
+            // New row or RelationID changed - compute unique_id / unique_ref and INSERT.
             // unique_id is a deterministic hash of all reference fields + effectiveRelId,
             // so the same reference under the same relation always gets the same key.
             const uid  = _computeRefUniqueId(ref, effectiveRelIdBigInt);
-            const uref = _computeUniqueRef(ref, uid);
-
-            // Deduplicate: skip if a row with this unique_id already exists
-            const dup = await client.query(
-              `SELECT 1 FROM ${req.pg.schema}.reference WHERE unique_id = $1 LIMIT 1`,
-              [uid]
-            );
-            if (dup.rowCount > 0) continue;
-
+            inserts.push({ uid, uref: _computeUniqueRef(ref, uid), cols, vals: cols.map(k => ref[k]) });
+          }
+        }
+        if (deleteIds.length)
+          await client.query(`DELETE FROM ${req.pg.schema}.reference WHERE unique_id = ANY($1)`, [deleteIds]);
+        if (inserts.length) {
+          // skip the rows that are already there (same key), and the repeats inside this request
+          const have = new Set((await client.query(
+            `SELECT unique_id FROM ${req.pg.schema}.reference WHERE unique_id = ANY($1)`, [inserts.map(x => x.uid)])).rows.map(r => String(r.unique_id)));
+          const fresh = [];
+          for (const x of inserts) { const k = String(x.uid); if (have.has(k)) continue; have.add(k); fresh.push(x); }
+          // rows with the same set of columns go into one statement (chunks keep the number of parameters low)
+          const groups = new Map();
+          for (const x of fresh) { const k = x.cols.join('\u0001'); if (!groups.has(k)) groups.set(k, []); groups.get(k).push(x); }
+          for (const rows of groups.values()) {
+            const cols = rows[0].cols;
             const allCols = ['id', 'unique_id', 'unique_ref', ...cols];
-            const vals    = [effectiveRelIdBigInt, uid, uref, ...cols.map(k => ref[k])];
-            const ph      = vals.map((_, i) => `$${i + 1}`).join(', ');
-            await client.query(
-              `INSERT INTO ${req.pg.schema}.reference (${allCols.map(c => `"${c}"`).join(', ')})
-               VALUES (${ph})
-               ON CONFLICT DO NOTHING`,   // a row that is already there (same key) is skipped, it must not roll back all the others
-              vals
-            );
+            const per = allCols.length;
+            const chunk = Math.max(1, Math.floor(30000 / per));
+            for (let i = 0; i < rows.length; i += chunk) {
+              const part = rows.slice(i, i + chunk);
+              const vals = [], ph = [];
+              part.forEach((x, r) => {
+                vals.push(effectiveRelIdBigInt, x.uid, x.uref, ...x.vals);
+                ph.push('(' + allCols.map((_, c) => `$${r * per + c + 1}`).join(', ') + ')');
+              });
+              await client.query(
+                `INSERT INTO ${req.pg.schema}.reference (${allCols.map(c => `"${c}"`).join(', ')})
+                 VALUES ${ph.join(', ')}
+                 ON CONFLICT DO NOTHING`,   // a row that is already there (same key) is skipped, it must not roll back all the others
+                vals
+              );
+            }
           }
         }
         await client.query('COMMIT');
@@ -8276,15 +8332,13 @@ app.post('/api/curation/delete-relation', dbLimiter, authMiddleware, async (req,
   const session = req.neo4j.driver.session({ database: req.neo4j.database });
   try {
     // RelationID is an integer property (indexed): the ids are converted with neo4j.int, as in write-relation
-    const del = await session.run(
-      'MATCH ()-[r]->() WHERE r.RelationID IN $ids DELETE r RETURN count(r) AS deleted',
-      { ids: ids.map(i => neo4j.int(i)) });
+    // the two databases are independent: both deletes run at the same time
+    const [del, pgRes] = await Promise.all([
+      session.run('MATCH ()-[r]->() WHERE r.RelationID IN $ids DELETE r RETURN count(r) AS deleted', { ids: ids.map(i => neo4j.int(i)) }),
+      (req.pg && req.pg.pool) ? req.pg.pool.query(`DELETE FROM ${req.pg.schema}.reference WHERE id = ANY($1::bigint[])`, [ids]) : Promise.resolve(null)
+    ]);
     const neo4jDeleted = del.records.length ? del.records[0].get('deleted').toNumber() : 0;
-    let pgDeleted = 0;
-    if (req.pg && req.pg.pool) {
-      const r = await req.pg.pool.query(`DELETE FROM ${req.pg.schema}.reference WHERE id = ANY($1::bigint[])`, [ids]);
-      pgDeleted = r.rowCount || 0;
-    }
+    const pgDeleted = pgRes ? (pgRes.rowCount || 0) : 0;
     console.log(`[curation] ${req.user.username}: deleted relation(s) ${ids.join(',')}: ${neo4jDeleted} in Neo4j, ${pgDeleted} reference rows in Postgres`);
     res.json({ success: true, neo4jDeleted, pgDeleted });
   } catch (err) {
