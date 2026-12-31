@@ -181,7 +181,7 @@ async function main() {
   }
 
   console.log(`\n=== Done: ${stats.changed} ${DRY_RUN ? 'would change' : 'downloaded'}, ${stats.same} unchanged, ${stats.failed} failed ===`);
-  console.log('settings.json, users.json and agent_library/* (except user_vocabulary.json) are not in the repo — your local copies are unchanged.');
+  console.log('settings.json, users.json and agent_skills/agent_library/* (except user_vocabulary.json) are not in the repo — your local copies are unchanged.');
   if (stats.failed) process.exitCode = 1;
 }
 
