@@ -292,19 +292,20 @@ def _assert_safe_external_url(url: str) -> str:
             )
     return host
 
-# This script lives in the Python/ folder; the data files (agent_library/, cypher_examples.json,
-# agent_skills/, users.json) are in the application folder one level up, next to server.js.
+# This script lives in the Python/ folder. users.json is in the application folder one level up,
+# next to server.js; everything the agents learn from or save (skills, Cypher examples, the
+# library of saved workflows) is in agent_skills/.
 APP_DIR = Path(__file__).resolve().parent.parent
-
-LIBRARY_DIR = APP_DIR / "agent_library"
-LIBRARY_DIR.mkdir(exist_ok=True)
-
-VOCAB_FILE     = LIBRARY_DIR / "user_vocabulary.json"
-EXAMPLES_FILE  = APP_DIR / "cypher_examples.json"
 
 # One subfolder per AI menu agent — see the Agent Skills section below.
 SKILLS_DIR = APP_DIR / "agent_skills"
 SKILLS_DIR.mkdir(exist_ok=True)
+
+LIBRARY_DIR = SKILLS_DIR / "agent_library"
+LIBRARY_DIR.mkdir(exist_ok=True)
+
+VOCAB_FILE     = LIBRARY_DIR / "user_vocabulary.json"
+EXAMPLES_FILE  = SKILLS_DIR / "cypher_examples.json"
 for _skill_agent_name in ("text2cypher", "summarize", "curate", "help"):
     (SKILLS_DIR / _skill_agent_name).mkdir(exist_ok=True)
 
