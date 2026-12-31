@@ -14,8 +14,11 @@ A web application for exploring, visualizing, and curating biological knowledge 
 
 ```
 graph-explorer/
-  server.js                       Backend server (Node.js/Express) — auth, graph/DB APIs, agent process supervisor,
-                                   Database -> Import RNEF / Curate / Update relations job runners
+  Node/                           All Node.js code of the app (never served to the browser; public/ is)
+    server.js                       Backend server (Node.js/Express) — auth, graph/DB APIs, agent process supervisor,
+                                     Database -> Import RNEF / Curate / Update relations job runners
+    github-upload.js, github-download.js   Publish to / restore from the GitHub repositories (see "Releasing to GitHub")
+    scripts/vendor-libs.js          One-time download of the browser libraries into public/vendor/ (node Node/scripts/vendor-libs.js)
   Python/                         All Python code of the app (server.js starts it from here)
     agent_service.py                AI agent backend (Python/FastAPI) — LLM chat loop, Cypher/SQL execution
     ncbi_articles.py                NCBI PubMed/PMC backup for Europe PMC: article lookup, search and full text (imported by agent_service.py)
@@ -66,7 +69,6 @@ graph-explorer/
   docs/                           Graph_Explorer_User_Manual.docx (end users), Graph_Explorer_FRD.docx (functional requirements)
   logs/                           Run logs written at runtime (gitignored): logs/import_logs, logs/curation_logs, logs/node_citation_logs,
                                    logs/relation_citation_logs, logs/relation_confidence_logs
-  github-upload.js, github-download.js   Publish to / restore from the GitHub repositories (see "Releasing to GitHub")
   .github/workflows/codeql.yml    CodeQL code scanning (JavaScript/TypeScript and Python)
 ```
 
@@ -126,7 +128,7 @@ Credentials are **never hardcoded in source**. There are two tiers:
 ## Starting the server
 
 ```bash
-node server.js
+node Node/server.js
 # → Graph Explorer running at http://localhost:3000
 ```
 
@@ -171,7 +173,7 @@ These items of the **Database** menu write to the shared Neo4j and Postgres data
 | Menu item | What it does |
 |---|---|
 | **Import RNEF** | Loads one `.rnef`/`.xml` file or a whole folder (a path on the **server**, with a Browse button; files are never uploaded through the browser) into Neo4j and Postgres: new nodes/relations are created, relations already present are not duplicated, and new references are added to Postgres. Choose the reference **Source**; the Import button is locked while a run is active; **Stop** ends the run. Coloured live output in the dialog; log in `logs/import_logs/`. |
-| **Curate** | Runs the numbered steps of `ResnetGraph/scripts/Neo4j/GraphCurator.cypher` (merging duplicate/similar relations and cleaning properties) one at a time. Tick the steps to run; the dialog shows the current step, per-step elapsed time, the number of relations changed/failed, a live progress and rough time-left estimate for the long `apoc.periodic.iterate` steps, and the number of relationships in the database before and after the run. **Stop** interrupts the running statement (it is rolled back). The first row refreshes `RelationNumberOfReferences`/`RelationNumberOfSentences` from Postgres (only where the Postgres count is larger). Log in `logs/curation_logs/`. |
+| **Curate** | Runs the numbered steps of `Python/ResnetGraph/scripts/Neo4j/GraphCurator.cypher` (merging duplicate/similar relations and cleaning properties) one at a time. Tick the steps to run; the dialog shows the current step, per-step elapsed time, the number of relations changed/failed, a live progress and rough time-left estimate for the long `apoc.periodic.iterate` steps, and the number of relationships in the database before and after the run. **Stop** interrupts the running statement (it is rolled back). The first row refreshes `RelationNumberOfReferences`/`RelationNumberOfSentences` from Postgres (only where the Postgres count is larger). Log in `logs/curation_logs/`. |
 | **Update relations** | Three steps, run together or independently: **1.** refresh `RelationNumberOfSentences`/`RelationNumberOfReferences` of every Neo4j relation whose count differs from Postgres **and copy the other relation properties** (`Source`, `Effect`, `CellLineName`, `CellType`, `ChangeType`, `Mechanism`, `ModificationType`, `NCT_ID`, `Organ`, `Organism`, `QuantitativeType`, `Tissue`; mapping `POSTGRES2NEO4J_RELPROPS` in `PSnx2Neo4j.py`) from the Postgres references matched by `RelationID`: a missing property is set to the value, a single value becomes a list `[old, new]`, a list gets the new value appended, and values already present are not added again; **2.** replace list-valued counts (left on relations that exist only in Neo4j and were merged by Curate) by the **sum** of the list; **3.** **Bibliometric credibility**: write the Neo4j relation property `Bibliometric credibility` from the Postgres column `scopus_data.relation_score` (`reference.unique_id = scopus_data.reference_id`, `reference.id` = `RelationID`); a relation merged by Curate (several RelationIDs) gets the **maximum** score; the value is replaced, up-to-date relations are not written. Step 2 runs after step 1; step 3 is independent. Step 3 needs an index on `scopus_data(reference_id)` to be fast. |
 | **Node citation count** | For each ticked relation type counts the distinct references of the relations of every node and stores the number with the node in Postgres as `Citation density (<relation type>)`. Nodes that already have it are skipped unless **Refresh all nodes** is ticked. Configurable number of Postgres workers; Stop; log in `logs/node_citation_logs/`. |
 | **Relation Citation enrichment** | For every relation of each ticked type calculates `2 · RelationNumberOfReferences / (Node1CitationDensity + Node2CitationDensity)` (Medscan references only) and writes it to Neo4j as `CitationEnrichement` (run Node citation count first). **Refresh all relations** rescoring; log in `logs/relation_citation_logs/`. **📈 Plot distribution** opens a dialog that lists all relation types alphabetically; tick any number of them to overlay their distributions, each normalised to probability density, drawn in the colour (and solid/dashed line style) the type has in the graph. A legend shows the relation counts and the out-of-range share, hovering shows the type, a click highlights a curve in yellow, and a two-handle slider zooms into a region of the x axis (the window is re-read from Neo4j with the same number of bins). |
@@ -247,13 +249,13 @@ sudo apt-get install -y nodejs python3 python3-pip
 cd /path/to/graph-explorer
 npm install
 pip install -r Python/requirements_agent.txt
-node server.js
+node Node/server.js
 ```
 
 To keep the server running after logout, use **pm2**:
 ```bash
 npm install -g pm2
-pm2 start server.js --name graph-explorer
+pm2 start Node/server.js --name graph-explorer
 pm2 save && pm2 startup
 ```
 
@@ -265,8 +267,8 @@ Colleagues connect at: `http://<server-ip>:3000`
 
 ```bash
 # the token is read from the GITHUB_TOKEN environment variable or from GithubToken.txt, never from a source file
-node github-upload.js [--dry-run]     # three repositories in one run; unchanged files are skipped
-node github-download.js [--dry-run]   # restore the project from GitHub (SOURCE=elsevier for the other repo)
+node Node/github-upload.js [--dry-run]     # three repositories in one run; unchanged files are skipped
+node Node/github-download.js [--dry-run]   # restore the project from GitHub (SOURCE=elsevier for the other repo)
 ```
 
 - Before a release run `npm run check:syntax` and `npm audit --omit=dev`, then `npm run release:dry-run` (lists what would be uploaded or updated; nothing is sent). A new source file is only published if it is in the `FILES` list of `github-upload.js`: after adding a file that another file imports, check the dry run shows it.
@@ -287,7 +289,7 @@ node github-download.js [--dry-run]   # restore the project from GitHub (SOURCE=
 | RNEF conversion fails | Ensure Python 3 is installed and on PATH |
 | Cannot reach Neo4j / PostgreSQL | Check VPN; update credentials via ⚙ Settings ▾ → Database → Databases |
 | "Connection test failed" in settings | Verify host, port, and credentials; check VPN |
-| Port 3000 already in use | `PORT=3001 node server.js` (Mac/Linux) · `set PORT=3001 && node server.js` (Windows) |
+| Port 3000 already in use | `PORT=3001 node Node/server.js` (Mac/Linux) · `set PORT=3001 && node Node/server.js` (Windows) |
 | Session expired after 12 hours | Log in again; save your work with File → Save Subgraph before long breaks |
 | Agent query times out | The agent now applies a 25-second server-side Cypher timeout and reports the exact query that timed out in chat so you (or the agent, on retry) can narrow it — e.g. add `shortestPath()`/`allShortestPaths()` instead of an unbounded variable-length match |
 | Curate/Refresh fails with `There is no procedure with the name apoc...` | Install the APOC plugin on the Neo4j server and allow the procedures used by `GraphCurator.cypher` |
