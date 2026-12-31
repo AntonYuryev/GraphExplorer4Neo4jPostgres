@@ -174,7 +174,10 @@ function _resolveConfigPath(envVarName, defaultFilename) {
 // SETTINGS_FILE env var overrides it) and is never served to clients (it is
 // outside the public/ directory).
 const SETTINGS_FILE  = _resolveConfigPath('SETTINGS_FILE', 'settings.json');
-const HISTORY_FILE   = path.join(APP_DIR, 'cypher_history.tsv');
+// The four query history files (Cypher, SQL, Cypher->SQL, SQL->Cypher) live in History/.
+const HISTORY_DIR    = path.join(APP_DIR, 'History');
+fs.mkdirSync(HISTORY_DIR, { recursive: true });
+const HISTORY_FILE   = path.join(HISTORY_DIR, 'cypher_history.tsv');
 // Persisted Pathway Collection Search indexes — PER USER (each user points at
 // their own local directory; one JSON file per user, loaded lazily into
 // memory — including a rebuilt FlexSearch text index — the first time that
@@ -3946,7 +3949,7 @@ function _historyDeleteRoute(file, fields) {
 
 // Cypher2SQL history: one NDJSON line per run { date, cypher, sql, count } (cypher / sql base64, v:2), shared by the admins like the
 // SQL history. count = rows returned by the SQL query.
-const C2S_HISTORY_FILE = path.join(APP_DIR, 'cypher2sql_history.tsv');
+const C2S_HISTORY_FILE = path.join(HISTORY_DIR, 'cypher2sql_history.tsv');
 app.get('/api/cypher2sql/history', dbLimiter, authMiddleware, adminMiddleware, (req, res) => {
   try {
     if (!fs.existsSync(C2S_HISTORY_FILE)) return res.json({ rows: [] });
@@ -3977,7 +3980,7 @@ app.post('/api/cypher2sql/history', dbLimiter, authMiddleware, adminMiddleware, 
 
 // SQL2Cypher history: one NDJSON line per run { date, sql, cypher, count } (sql / cypher base64, v:2), shared by the admins like the
 // Cypher2SQL history. cypher is empty when only the SQL query was used. count = rows returned by the SQL query.
-const S2C_HISTORY_FILE = path.join(APP_DIR, 'sql2cypher_history.tsv');
+const S2C_HISTORY_FILE = path.join(HISTORY_DIR, 'sql2cypher_history.tsv');
 app.get('/api/sql2cypher/history', dbLimiter, authMiddleware, adminMiddleware, (req, res) => {
   try {
     if (!fs.existsSync(S2C_HISTORY_FILE)) return res.json({ rows: [] });
@@ -4954,7 +4957,7 @@ app.post('/api/cypher/history', dbLimiter, authMiddleware, (req, res) => {
 // these. Kept as a SEPARATE file/endpoint pair from Cypher history rather
 // than merging the two, since the two query languages/editors are distinct
 // features with their own menu entries.
-const SQL_HISTORY_FILE = path.join(APP_DIR, 'sql_history.tsv');
+const SQL_HISTORY_FILE = path.join(HISTORY_DIR, 'sql_history.tsv');
 
 app.get('/api/sql/history', dbLimiter, authMiddleware, (req, res) => {
   if (req.user.role !== 'admin') return res.status(403).json({ error: 'Admin only' });
