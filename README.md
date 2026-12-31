@@ -48,14 +48,14 @@ graph-explorer/
       scripts/Neo4j/GraphCurator.cypher   The curation steps run by Database -> Curate (edit this file to change them)
       github-sync.js                Sync of Python/ResnetGraph/ElsevierAPI with the ElsevierAPI_Project repository
   agent_skills/                   Small editable skill files (*.md) pulled into the agent prompts only when relevant
-  cypher_examples.json            Curated few-shot Cypher examples the agent learns this graph's conventions from
+    cypher_examples.json          Curated few-shot Cypher examples the agent learns this graph's conventions from
+    agent_library/user_vocabulary.json  Starter vocabulary shared in the repo (see below) — everything else in
+                                   agent_skills/agent_library/ (saved workflow snapshots, which can embed a live LLM API
+                                   key) is per-installation state and never committed
   package.json                    Node dependency list
   settings.example.json           Template for settings.json (copy and fill in your own credentials)
   settings.json                   Real DB/LLM credentials — created locally, never committed
   users.json                      User accounts (bcrypt-hashed passwords) — created locally, never committed
-  agent_library/user_vocabulary.json  Starter vocabulary shared in the repo (see below) — everything else in
-                                   agent_library/ (saved workflow snapshots, which can embed a live LLM API
-                                   key) is per-installation state and never committed
   public/
     index.html                    App HTML, dialogs, and menus
     app.js                        All frontend logic
@@ -121,7 +121,7 @@ Credentials are **never hardcoded in source**. There are two tiers:
 4. Open **⚙ Settings ▾ → Database → Connection URLs** and enter the shared Neo4j URL and Postgres host (`host` or `host:port`). Separately, open **⚙ Settings ▾ → Agentic AI / LLM** and add the LLM provider URL(s) you want available (e.g. Google Gemini's endpoint, Anthropic's endpoint, or a self-hosted OpenAI-compatible one) — admin-managed the same way as the database endpoints, not something individual users type in freely.
 5. Open **⚙ Settings ▾ → Database → Databases**, press **Add**, enter your own Neo4j database/username/password and Postgres database/schema/username/password, and **Connect**. Under **⚙ Settings ▾ → Agentic AI / LLM** pick an LLM provider from the admin's list plus your own API key.
 
-`settings.json` and `users.json` are listed in `.gitignore` — **never commit them**. The `agent_library/` folder is also gitignored: saved agent workflow snapshots can embed your LLM API key in their stored configuration, so it must stay local too.
+`settings.json` and `users.json` are listed in `.gitignore` — **never commit them**. The `agent_skills/agent_library/` folder is also gitignored: saved agent workflow snapshots can embed your LLM API key in their stored configuration, so it must stay local too.
 
 ---
 
