@@ -382,7 +382,7 @@
         <div class="menu-item" onclick="copySelection();closeMenus()">Copy</div>
         <div class="menu-item" id="mi-paste" onclick="pasteClipboard();closeMenus()">Paste</div>
         <div class="menu-separator"></div>
-        <div class="menu-item" onclick="deleteSelection();closeMenus()">Delete selected</div>
+        <div class="menu-item" onclick="deleteSelection();closeMenus()">Remove selected from graph</div>
         <div class="menu-item" onclick="clearGraph();closeMenus()">Clear graph</div>
         <div class="menu-separator"></div>
         <div class="menu-item" id="me-create-relation" style="display:none;color:#3a4060;pointer-events:none" onclick="openBinaryRelationDialog();closeMenus()" title="Select exactly two entities">Create/Edit Binary Relation</div>
@@ -1308,6 +1308,7 @@
   <div class="ctx-item" id="ctx-sum-evidence" onclick="summarizeEvidenceFromContext()" style="display:none">📝 Summarize evidence</div>
   <div class="ctx-item" id="ctx-sum-articles" onclick="summarizeRecentArticlesFromContext()" style="display:none">📰 Summarize 10 recent articles</div>
   <div class="ctx-item" id="ctx-sum-methods" onclick="summarizeMethodsFromContext()" style="display:none">🔬 Summarize methods</div>
+  <div class="ctx-item" id="ctx-alphamissense" onclick="openAlphaMissenseFromContext()" style="display:none" title="Opens alphamissense.hegelab.org (external site; its data is licensed for non-commercial research use)">🧬 AlphaMissense (hegelab.org)</div>
   <div class="ctx-item" id="ctx-clone" onclick="cloneNodeFromContext()" style="display:none">🔗 Clone node</div>
   <div class="ctx-separator" id="ctx-sep-clone" style="display:none"></div>
   <div class="ctx-item" id="ctx-unclone" onclick="removeCloneFromContext()" style="display:none">🗑️ Remove clone</div>
@@ -2244,6 +2245,7 @@
 <div id="curation-modal" class="modal-backdrop" style="display:none">
   <div class="modal-box" style="min-width:580px;max-height:80vh;display:flex;flex-direction:column" onclick="event.stopPropagation()">
     <h3 id="curation-title">Edit Properties</h3>
+    <datalist id="curation-prop-key-list"></datalist>
     <div id="curation-props-container" style="overflow-y:auto;flex:1;margin-bottom:12px"></div>
     <button class="btn-ghost" style="width:fit-content;margin-bottom:16px" onclick="addPropertyRow()">+ Add Property</button>
     <div class="modal-actions" style="align-items:center">
@@ -2696,6 +2698,7 @@
 </div>
 
 <!-- Create/Edit Binary Relation modal -->
+<button id="rcp-restore" onclick="restorePairRelationDialog()" style="display:none;position:fixed;right:18px;bottom:18px;z-index:5000;background:#1d3a6e;border:1px solid #4f8ef7;color:#e0e4f4;border-radius:20px;padding:8px 16px;font-size:13px;cursor:pointer;box-shadow:0 4px 16px rgba(0,0,0,.6)">&#9998; Create/Edit Binary Relation (unsaved) &ndash; restore</button>
 <div id="rc-pair-modal" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.65);z-index:2500;align-items:flex-start;justify-content:center;overflow-y:auto;padding:36px 16px 60px">
   <div style="background:#0d1117;border:1px solid #3a3f55;border-radius:10px;width:1000px;max-width:95vw;box-shadow:0 8px 40px rgba(0,0,0,.7);position:relative">
     <div id="rcp-schema-loading" style="display:none;position:absolute;inset:0;background:rgba(13,17,23,.88);border-radius:10px;z-index:10;flex-direction:column;align-items:center;justify-content:center;gap:12px">
@@ -2704,7 +2707,7 @@
     </div>
     <div style="display:flex;align-items:center;justify-content:space-between;padding:18px 22px 14px;border-bottom:1px solid #1a2040">
       <span id="rcp-title" style="font-size:16px;font-weight:600;color:#e0e4f4">Create/Edit Binary Relation</span>
-      <button onclick="closePairRelationDialog()" style="background:none;border:none;color:#7a8099;font-size:22px;cursor:pointer;line-height:1;padding:0 4px">×</button>
+      <span><button onclick="minimizePairRelationDialog()" title="Minimize: hide the dialog without closing it (to use the chat or the graph); restore it with the button at the bottom right" style="background:none;border:none;color:#7a8099;font-size:20px;cursor:pointer;line-height:1;padding:0 8px">&#8211;</button><button onclick="closePairRelationDialog()" style="background:none;border:none;color:#7a8099;font-size:22px;cursor:pointer;line-height:1;padding:0 4px">×</button></span>
     </div>
     <div style="padding:14px 22px;display:flex;flex-direction:column;gap:12px">
       <div>
