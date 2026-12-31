@@ -16,35 +16,36 @@ A web application for exploring, visualizing, and curating biological knowledge 
 graph-explorer/
   server.js                       Backend server (Node.js/Express) — auth, graph/DB APIs, agent process supervisor,
                                    Database -> Import RNEF / Curate / Update relations job runners
-  agent_service.py                AI agent backend (Python/FastAPI) — LLM chat loop, Cypher/SQL execution
-  ncbi_articles.py                NCBI PubMed/PMC backup for Europe PMC: article lookup, search and full text (imported by agent_service.py)
-  cypher_guard.py                 Write guard: the AI agent never runs a Cypher statement that changes the database (imported by agent_service.py and text2cypher_agent.py)
-  ranking_runner.py, ranking_paginate.py, ranking_compare.py   Ranking -> Indications for targets: the runner, the paging/sorting of its result sheets, and a tool that compares two runs
-  summarize_agent.py              Literature summarization agent (default outline, Methods/Procedures prompts)
-  text2cypher_agent.py            Natural-language → Cypher agent; Text2graph (describe a pathway in text, get it as a graph)
-  medscan_markup.py               Text2graph "Find entities": marks up text with a local Elsevier NLP (Medscan) installation
+  Python/                         All Python code of the app (server.js starts it from here)
+    agent_service.py                AI agent backend (Python/FastAPI) — LLM chat loop, Cypher/SQL execution
+    ncbi_articles.py                NCBI PubMed/PMC backup for Europe PMC: article lookup, search and full text (imported by agent_service.py)
+    cypher_guard.py                 Write guard: the AI agent never runs a Cypher statement that changes the database (imported by agent_service.py and text2cypher_agent.py)
+    ranking_runner.py, ranking_paginate.py, ranking_compare.py   Ranking -> Indications for targets: the runner, the paging/sorting of its result sheets, and a tool that compares two runs
+    summarize_agent.py              Literature summarization agent (default outline, Methods/Procedures prompts)
+    text2cypher_agent.py            Natural-language → Cypher agent; Text2graph (describe a pathway in text, get it as a graph)
+    medscan_markup.py               Text2graph "Find entities": marks up text with a local Elsevier NLP (Medscan) installation
+    requirements_agent.txt          Python dependencies (agent service and the ResnetGraph runners)
+    rnef_to_json.py                 RNEF → JSON converter for a single pathway (invoked by server.js per-file)
+    rnef_index.py                   Walks an entire pathway collection directory once, building the lightweight
+                                     index that powers Pathway Collection Browse/Search/Statistics/Anatomy Index
+                                     and Pathway Alias resolution (invoked by server.js, separate from rnef_to_json.py)
+    rnef_import_runner.py           Database -> Import RNEF: loads .rnef/.xml files into Neo4j + Postgres (started by server.js)
+    curation_runner.py              Database -> Curate / Update relations: refreshes relation reference/sentence
+                                     counts in Neo4j from Postgres, copies relation properties, writes Bibliometric credibility
+                                     from scopus_data.relation_score (started by server.js)
+    node_citation_runner.py         Database -> Node citation count: counts the references of each node's relations, per relation
+                                     type, and stores them with the node in Postgres (started by server.js)
+    relation_citation_runner.py     Database -> Relation citation enrichment: writes CitationEnrichement to every relation in Neo4j from the
+                                     references of the relation and the citation densities of its two nodes (started by server.js)
+    relation_confidence_runner.py   Database -> Relation confidence: empirical p-value (x100, share with a lower score) of the Citation enrichment of each relation among the
+                                     relations of its type, written to Neo4j as "Assertion confidence" (started by server.js)
+    ResnetGraph/
+      ElsevierAPI/                  The subset of the ElsevierAPI Python library the runners import
+                                     (api/EmbioPSG_API, api/ResnetAPI, utils) — also published separately, see "Releasing to GitHub"
+      scripts/Neo4j/GraphCurator.cypher   The curation steps run by Database -> Curate (edit this file to change them)
+      github-sync.js                Sync of Python/ResnetGraph/ElsevierAPI with the ElsevierAPI_Project repository
   agent_skills/                   Small editable skill files (*.md) pulled into the agent prompts only when relevant
-  requirements_agent.txt          Python dependencies (agent service and the ResnetGraph runners)
   cypher_examples.json            Curated few-shot Cypher examples the agent learns this graph's conventions from
-  rnef_to_json.py                 RNEF → JSON converter for a single pathway (invoked by server.js per-file)
-  rnef_index.py                   Walks an entire pathway collection directory once, building the lightweight
-                                   index that powers Pathway Collection Browse/Search/Statistics/Anatomy Index
-                                   and Pathway Alias resolution (invoked by server.js, separate from rnef_to_json.py)
-  rnef_import_runner.py           Database -> Import RNEF: loads .rnef/.xml files into Neo4j + Postgres (started by server.js)
-  curation_runner.py              Database -> Curate / Update relations: refreshes relation reference/sentence
-                                   counts in Neo4j from Postgres, copies relation properties, writes Bibliometric credibility
-                                   from scopus_data.relation_score (started by server.js)
-  node_citation_runner.py         Database -> Node citation count: counts the references of each node's relations, per relation
-                                   type, and stores them with the node in Postgres (started by server.js)
-  relation_citation_runner.py     Database -> Relation citation enrichment: writes CitationEnrichement to every relation in Neo4j from the
-                                   references of the relation and the citation densities of its two nodes (started by server.js)
-  relation_confidence_runner.py   Database -> Relation confidence: empirical p-value (x100, share with a lower score) of the Citation enrichment of each relation among the
-                                   relations of its type, written to Neo4j as "Assertion confidence" (started by server.js)
-  ResnetGraph/
-    ElsevierAPI/                  The subset of the ElsevierAPI Python library the runners import
-                                   (api/EmbioPSG_API, api/ResnetAPI, utils) — also published separately, see "Releasing to GitHub"
-    scripts/Neo4j/GraphCurator.cypher   The curation steps run by Database -> Curate (edit this file to change them)
-    github-sync.js                Sync of ResnetGraph/ElsevierAPI with the ElsevierAPI_Project repository
   package.json                    Node dependency list
   settings.example.json           Template for settings.json (copy and fill in your own credentials)
   settings.json                   Real DB/LLM credentials — created locally, never committed
@@ -79,7 +80,7 @@ graph-explorer/
 
 **Python 3.10+** — required for RNEF file conversion, the AI agent service, and the Database → Import RNEF / Curate / Update relations runners. Install dependencies with:
 ```bash
-pip install -r requirements_agent.txt
+pip install -r Python/requirements_agent.txt
 ```
 
 **An LLM API key** — the agent supports Anthropic Claude (native), Google Gemini (via an OpenAI-compatible endpoint), or any other OpenAI-compatible provider. An admin sets up the provider **URL** once (Settings → Agentic AI / LLM — admin-managed the same way as the Neo4j/Postgres connection URLs under URL Connections for Database Endpoints); each user then picks that provider and enters their own **API key** under My Connection after first login. No key is required just to browse the graph without the AI agent.
@@ -98,7 +99,7 @@ The machine also needs network access to:
 ```bash
 cd graph-explorer
 npm install
-pip install -r requirements_agent.txt
+pip install -r Python/requirements_agent.txt
 ```
 
 ---
@@ -129,7 +130,7 @@ node server.js
 # → Graph Explorer running at http://localhost:3000
 ```
 
-`server.js` automatically spawns `agent_service.py` as a child process (auto-detecting `python3`/`python`/`py`), waits for its health check, and pushes your Neo4j/Postgres/LLM configuration and schema to it. If the agent process crashes, it's restarted automatically. The agent service listens only on `127.0.0.1` — it is never reachable directly, only through `server.js`'s own proxy.
+`server.js` automatically spawns `Python/agent_service.py` as a child process (auto-detecting `python3`/`python`/`py`), waits for its health check, and pushes your Neo4j/Postgres/LLM configuration and schema to it. If the agent process crashes, it's restarted automatically. The agent service listens only on `127.0.0.1` — it is never reachable directly, only through `server.js`'s own proxy.
 
 Open **http://localhost:3000** in your browser. Stop the server with **Ctrl+C**.
 
@@ -245,7 +246,7 @@ sudo apt-get install -y nodejs python3 python3-pip
 
 cd /path/to/graph-explorer
 npm install
-pip install -r requirements_agent.txt
+pip install -r Python/requirements_agent.txt
 node server.js
 ```
 
@@ -269,7 +270,7 @@ node github-download.js [--dry-run]   # restore the project from GitHub (SOURCE=
 ```
 
 - Before a release run `npm run check:syntax` and `npm audit --omit=dev`, then `npm run release:dry-run` (lists what would be uploaded or updated; nothing is sent). A new source file is only published if it is in the `FILES` list of `github-upload.js`: after adding a file that another file imports, check the dry run shows it.
-- `github-upload.js` publishes the file list at the top of the script to `AntonYuryev/GraphExplorer4Neo4jPostgres` and `elsevier-health/psg-graphexplorer-neo4j-postgres`, and syncs `ResnetGraph/ElsevierAPI` plus `GraphCurator.cypher` to `AntonYuryev/ElsevierAPI_Project`. Add a new source file to that list when you add one.
+- `github-upload.js` publishes the file list at the top of the script to `AntonYuryev/GraphExplorer4Neo4jPostgres` and `elsevier-health/psg-graphexplorer-neo4j-postgres`, and syncs `Python/ResnetGraph/ElsevierAPI` plus `GraphCurator.cypher` to `AntonYuryev/ElsevierAPI_Project`. Add a new source file to that list when you add one.
 - `github-download.js` downloads every file in the repository tree and never overwrites `settings*.json`, `users*.json` or `GithubToken.txt`.
 - The token needs the `repo` scope (plus `workflow` to publish `.github/workflows/codeql.yml`). Keep `GithubToken.txt` out of Git (it is in `.gitignore`).
 - Pushes to GitHub run CodeQL (`.github/workflows/codeql.yml`) for JavaScript/TypeScript and Python.
@@ -282,7 +283,7 @@ node github-download.js [--dry-run]   # restore the project from GitHub (SOURCE=
 |---|---|
 | `node: command not found` | Install Node.js ≥ 18 from https://nodejs.org |
 | `Cannot find module 'express'` | Run `npm install` inside the project folder |
-| Agent panel shows "disconnected" | Check that Python 3.10+ and `pip install -r requirements_agent.txt` succeeded; check the server console for `[agent]` startup logs |
+| Agent panel shows "disconnected" | Check that Python 3.10+ and `pip install -r Python/requirements_agent.txt` succeeded; check the server console for `[agent]` startup logs |
 | RNEF conversion fails | Ensure Python 3 is installed and on PATH |
 | Cannot reach Neo4j / PostgreSQL | Check VPN; update credentials via ⚙ Settings ▾ → Database → Databases |
 | "Connection test failed" in settings | Verify host, port, and credentials; check VPN |
