@@ -3146,7 +3146,7 @@ async function runSql2Cypher() {
     // The SQL query ends with LIMIT n (n < 1000): the user asked for a small look, and counting all the relations the Cypher
     // query matches first (a scan of every relation, slow) cannot change the outcome: run it directly.
     var _sqlLimit = /\bLIMIT\s+(\d+)(?:\s+OFFSET\s+\d+)?$/i.exec((function (q) { q = q.trim(); while (q.charAt(q.length - 1) === ';') q = q.slice(0, -1).trim(); return q; })(sql));   // trailing ';' and blanks are removed first, so the pattern needs no backtracking-prone \s*;?\s*$
-    await runQuery(false, { skipCount: !!_sqlLimit && parseInt(_sqlLimit[1], 10) < 1000, parts: queryParts });
+    await runQuery(false, { skipCount: !!_sqlLimit && parseInt(_sqlLimit[1], 10) < 1000, parts: queryParts, sqlHint: sql });
     _s2cStatus('');      // the run is over: the progress message must not stay in the dialog
   } catch (err) {
     _s2cStatus(err.message || String(err), 'error');
@@ -6778,7 +6778,18 @@ async function quickNodeSearch() {
 }
 
 
+// The description of a tab's graph (the Cypher query, or the SQL + Cypher of SQL2Cypher): shown as the tooltip of the tab name and saved with the subgraph.
+// Callers set window._nextGraphDescription just before renderGraph(); a graph rendered without one has no description.
+function _setTabDescription(idx, text) {
+  var t = tabs[idx]; if (!t) return;
+  if (text) t.description = String(text); else delete t.description;
+  renderTabBar();
+}
+function _queryDescription(cypher, sql) {
+  return (sql ? 'SQL query:\n' + String(sql).trim() + '\n\nCypher query:\n' : '') + String(cypher || '').trim();
+}
 function renderGraph(data, savedPositions) {
+  try { if (tabs[activeTabIdx]) { var _d = window._nextGraphDescription; window._nextGraphDescription = ''; if (_d) tabs[activeTabIdx].description = _d; else delete tabs[activeTabIdx].description; } } catch (e) {}
   try { _hubifyByRelId(data); } catch (e) { console.warn('[hubify] skipped:', e); }   // multi-participant relations -> one hub node
   graphData = data;
   refsCache = {};
@@ -9312,7 +9323,8 @@ async function runQuery(mergeIntoExisting, opts) {   // opts.skipCount: run with
         // Name the tab like a graph result: query text first, then a short LLM-generated name (was left as "Pathway N").
         updateCurrentTabName(shortQ);
         tabs[startTabIdx]._tableCypher = query;
-        _nameGraphFromCypher(query, tabs[startTabIdx].id, startTabIdx, 'table');
+        _setTabDescription(startTabIdx, _queryDescription(query, opts && opts.sqlHint));
+        _nameGraphFromCypher(query, tabs[startTabIdx].id, startTabIdx, 'table', opts && opts.sqlHint);
       } else if (mergeIntoExisting && cy && cy.elements().length) {
         // "Add to graph" — merge into whatever's already on the canvas instead of
         // replacing it. mergeGraphData() dedupes nodes by URN and edges by id, so
@@ -9325,13 +9337,14 @@ async function runQuery(mergeIntoExisting, opts) {   // opts.skipCount: run with
       } else {
         updateCurrentTabName(shortQ);
         hideQueryResultTable();
+        window._nextGraphDescription = _queryDescription(query, opts && opts.sqlHint);
         renderGraph(data);
         markActiveTabDirty();   // Cypher result is unsaved by definition
         // Build the central Graph object from the Cypher result (REQ-2.1, REQ-3.2.x).
         // Name starts as the 40-char query truncation; _nameGraphFromCypher()
         // will overwrite it asynchronously with an AI-generated name (REQ-3.2.3/4).
         SummarizeRequest.NodeJSGraph = Graph.fromCypher(data, query, shortQ);
-        _nameGraphFromCypher(query, tabs[startTabIdx].id, startTabIdx);
+        _nameGraphFromCypher(query, tabs[startTabIdx].id, startTabIdx, undefined, opts && opts.sqlHint);
         if (document.getElementById('table-view').style.display !== 'none') {
           await loadTableData();
         }
@@ -9340,6 +9353,7 @@ async function runQuery(mergeIntoExisting, opts) {   // opts.skipCount: run with
       // User switched away — store results so they appear when they come back
       tabs[startTabIdx].name = shortQ;
       tabs[startTabIdx].snapshot.pendingGraphData = data;
+      tabs[startTabIdx].snapshot.pendingDescription = _queryDescription(query, opts && opts.sqlHint);
     }
   } catch(err) {
     var startTabIdx = tabs.findIndex(function(t) { return t.id === startTabId; });
@@ -9373,12 +9387,13 @@ async function runQuery(mergeIntoExisting, opts) {   // opts.skipCount: run with
  * @param {number} tabIdx      index of that tab at query time
  */
 // kind = 'table' for a query whose result is a table (no graph); the name is then kept on the tab only.
-async function _nameGraphFromCypher_(cypher, tabId, tabIdx, kind) {
+async function _nameGraphFromCypher_(cypher, tabId, tabIdx, kind, sqlHint) {
   var isTable = kind === 'table';
   // LLM config lives server-side (users.json) — no client-side model_name check needed.
   var prompt =
     'Give a succinct name (5 words max) for the ' + (isTable ? 'table of results' : 'graph') + ' produced by this Cypher query. ' +
-    'Reply with ONLY the name — no quotes, no punctuation, no extra text.\n\nQuery:\n' + cypher;
+    'Reply with ONLY the name — no quotes, no punctuation, no extra text.\n\nQuery:\n' + cypher +
+    (sqlHint ? '\n\n(This Cypher query only fetches the nodes/relations by the ids that the following SQL query selected; name the graph after what the SQL query looks for.)\nSQL query:\n' + String(sqlHint).slice(0, 1500) : '');
 
   // Helper: set the tab label (works whether tab is active or backgrounded)
   function _setTabName(name) {
@@ -9535,10 +9550,10 @@ function _restoreNamingPlaceholder(tabId, fallback) {
   if (idx === activeTabIdx) { updateCurrentTabName(fallback); }
   else { tabs[idx].name = fallback; renderTabBar(); }
 }
-async function _nameGraphFromCypher(cypher, tabId, tabIdx, kind) {
+async function _nameGraphFromCypher(cypher, tabId, tabIdx, kind, sqlHint) {
   var prev = _tabNameById(tabId);
   if (!prev || prev === NAMING_PLACEHOLDER) prev = cypher.length > 40 ? cypher.substring(0, 40) + '…' : cypher;
-  try { return await _nameGraphFromCypher_(cypher, tabId, tabIdx, kind); }
+  try { return await _nameGraphFromCypher_(cypher, tabId, tabIdx, kind, sqlHint); }
   finally { _restoreNamingPlaceholder(tabId, prev); }
 }
 async function _nameTabFromExplore(description, tabId, tabIdx) {
@@ -12744,6 +12759,7 @@ function confirmSave() {
   var saveData = {
     name: name,
     query: currentQuery,
+    description: (tabs[activeTabIdx] && tabs[activeTabIdx].description) || '',   // the Cypher (or SQL + Cypher) query that produced the graph
     savedAt: new Date().toISOString(),
     layout: currentLayout,
     positions: positions,
@@ -12814,6 +12830,7 @@ function loadSubgraph(event) {
       SummarizeRequest.NodeJSGraph = Graph.fromRnef(data);
       if (!SummarizeRequest.NodeJSGraph.Name)
         SummarizeRequest.NodeJSGraph.Name = file.name.replace(/\.json$/i, '');
+      window._nextGraphDescription = (typeof data.description === 'string' && data.description) ? data.description : (data.query || '');
       renderGraph(data.graphData, data.positions || null);
       updateCurrentTabName(SummarizeRequest.NodeJSGraph.Name || file.name.replace(/\.json$/i, ''));
 
@@ -17284,6 +17301,7 @@ async function rcLoadRefs() {
   var inlineRefs = _inlineReferencesForEdge(_rc.existingEdge);
   var merged = _mergeInlineAndDbRefs(inlineRefs, dbRefs);
   _rc.refs = merged.map(function(r) { return Object.assign({ _mode: 'view' }, r); });
+  _rc._deletedRefs = [];
 
   // Always start with at least one editable section for new relations
   if (!_rc.refs.length) _rc.refs = [{ _mode: 'edit', _new: true }];
@@ -17547,7 +17565,7 @@ function rcRefAddField() {
 function rcDeleteRef() {
   var ref = _rc.refs[_rc.refIdx];
   if (!ref) return;
-  if (!ref._new) ref._deleted = true;   // mark for server-side deletion
+  if (!ref._new) { ref._deleted = true; (_rc._deletedRefs = _rc._deletedRefs || []).push(ref); }   // the save sends it with _deleted: the server deletes its row
   _rc.refs.splice(_rc.refIdx, 1);
   if (_rc.refIdx >= _rc.refs.length) _rc.refIdx = Math.max(0, _rc.refs.length - 1);
   rcRenderRefNav();
@@ -17562,23 +17580,32 @@ function rcAddNewRef() {
 }
 
 // Yes/No question; "No" is the default (focused, Esc answers No). Resolves true only for Yes.
-function _askYesNo(title, text) {
+// withCancel: a third button "Cancel" (and Escape) answers null = do nothing, back to the dialog that asked; without it Escape means No
+function _askYesNo(title, text, withCancel) {
   return new Promise(function(resolve) {
     var bd = document.createElement('div');
     bd.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:200000;display:flex;align-items:center;justify-content:center';
     var box = document.createElement('div');
     box.style.cssText = 'background:#1a1f33;border:1px solid #3a4160;border-radius:10px;padding:20px 24px;width:460px;max-width:92vw;color:#e0e0e0;box-shadow:0 8px 32px rgba(0,0,0,.6)';
     var h = document.createElement('div'); h.textContent = title; h.style.cssText = 'font-size:16px;font-weight:600;margin-bottom:10px';
-    var t = document.createElement('div'); t.textContent = text; t.style.cssText = 'font-size:12px;color:#aab;white-space:pre-line;margin-bottom:16px';
+    var t = document.createElement('div'); t.style.cssText = 'font-size:12px;color:#aab;white-space:pre-line;margin-bottom:16px';
+    // the quoted button names in the text ("Yes", "No", "Cancel") are shown in bold
+    String(text).split(/("(?:Yes|No|Cancel)")/).forEach(function(part, i) {
+      if (i % 2) { var bold = document.createElement('b'); bold.textContent = part; bold.style.cssText = 'color:#e0e0e0'; t.appendChild(bold); }
+      else if (part) t.appendChild(document.createTextNode(part));
+    });
     var row = document.createElement('div'); row.style.cssText = 'display:flex;justify-content:flex-end;gap:8px';
     var yes = document.createElement('button'); yes.className = 'btn-ghost'; yes.textContent = 'Yes';
     var no = document.createElement('button'); no.className = 'btn-primary'; no.textContent = 'No';
+    var cancel = null;
+    if (withCancel) { cancel = document.createElement('button'); cancel.className = 'btn-ghost'; cancel.textContent = 'Cancel'; cancel.title = 'Do nothing: back to the relation dialog'; }
     function done(v) { document.removeEventListener('keydown', key, true); bd.remove(); resolve(v); }
-    function key(e) { if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); done(false); } }
+    function key(e) { if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); done(withCancel ? null : false); } }
     yes.onclick = function() { done(true); };
     no.onclick = function() { done(false); };
+    if (cancel) cancel.onclick = function() { done(null); };
     document.addEventListener('keydown', key, true);
-    row.appendChild(yes); row.appendChild(no);
+    row.appendChild(yes); row.appendChild(no); if (cancel) row.appendChild(cancel);
     box.appendChild(h); box.appendChild(t); box.appendChild(row); bd.appendChild(box);
     document.body.appendChild(bd);
     no.focus();
@@ -17647,7 +17674,7 @@ async function rcSaveToDatabase() {
     if (r._deleted) return true;
     // Include non-empty new refs and all edited existing refs
     return Object.keys(r).some(function(k) { return !k.startsWith('_') && r[k]; });
-  });
+  }).concat((_rc._deletedRefs || []).filter(function(r) { return r.unique_id; }));      // the references the user deleted: removed from the list shown, still to be deleted in the database
 
   if (_rc.mode === 'create') {
     try { setProgressMsg('\u23F3 Reading references of the selected relations\u2026'); _ccAddCopied(refsToSend, await _ccCollectRefs('rc')); setProgressMsg(null); }
@@ -17665,9 +17692,20 @@ async function rcSaveToDatabase() {
   if (oldRelIds.length) {
     deleteOld = await _askYesNo('Delete old relation from database?',
       'The edited relation has a new RelationID (' + _rc.currentRelId + '), so it is saved as a new relation.\n' +
-      'Old RelationID: ' + oldRelIds.join(', ') + '.\nYes deletes the old relation from Neo4j and its references from Postgres.');
+      'Old RelationID: ' + oldRelIds.join(', ') + '.\n"Yes" deletes the old relation from Neo4j and its references from Postgres. "No" keeps it. "Cancel" saves nothing and returns to the relation dialog.', true);
+    if (deleteOld === null) return;                       // Cancel: nothing is saved, the dialog stays open
   }
 
+  // The old relation is deleted at the same time as the new one is written (two requests running together); the outcome is a promise that
+  // never rejects ({res} or {err}) and is looked at after the save.
+  var delPromise = deleteOld
+    ? api('/api/curation/delete-relation', { relationIds: oldRelIds }).then(function(r) { return { res: r }; }, function(e) { return { err: e }; })
+    : null;
+  var _delNote = async function() {
+    if (!delPromise) return '';
+    var d = await delPromise;
+    return d.err ? '' : '\n\nThe old relation has already been deleted: press Save to Database again to create the new relation.';
+  };
   setProgressMsg('⏳ Saving relation…');
   try {
     var result = await api('/api/curation/write-relation', {
@@ -17681,7 +17719,7 @@ async function rcSaveToDatabase() {
     });
     setProgressMsg(null);
 
-    if (result.error) { alert('Save failed: ' + result.error); return; }
+    if (result.error) { alert('Save failed: ' + result.error + await _delNote()); return; }
 
     // Merge the new/updated edge into the current graph
     pushUndo();
@@ -17752,9 +17790,12 @@ async function rcSaveToDatabase() {
       }
     }
     var deletedMsg = '';
-    if (deleteOld) {
-      try {
-        var del = await api('/api/curation/delete-relation', { relationIds: oldRelIds });
+    if (delPromise) {
+      var delOut = await delPromise;
+      if (delOut.err) {
+        alert('The new relation was saved, but the old relation could not be deleted: ' + (delOut.err.message || delOut.err));
+      } else {
+        var del = delOut.res;
         deletedMsg = ' Old relation deleted (' + del.neo4jDeleted + ' in Neo4j, ' + del.pgDeleted + ' reference rows in Postgres).';
         var oldEdge = _rc.existingEdge;                    // the old relation is gone: remove it from the graph too
         if (oldEdge && oldEdge.length) {
@@ -17762,8 +17803,6 @@ async function rcSaveToDatabase() {
           graphData.edges = graphData.edges.filter(function(e) { return String(e.id) !== oldId; });
           cy.remove(oldEdge);
         }
-      } catch (delErr) {
-        alert('The new relation was saved, but the old relation could not be deleted: ' + (delErr.message || delErr));
       }
     }
     updateStats();
@@ -17772,7 +17811,7 @@ async function rcSaveToDatabase() {
     showAlignHint('Relation saved to database.' + deletedMsg);
   } catch(err) {
     setProgressMsg(null);
-    alert('Save failed: ' + (err.message || err));
+    alert('Save failed: ' + (err.message || err) + await _delNote());
   }
 }
 
@@ -17809,7 +17848,7 @@ function openPairRelationDialog() {
   rcPairRenderVisual();
   rcPairRenderProps();
   rcPairHideRefsPanel();
-  document.getElementById('rc-pair-modal').style.display = 'flex';
+  document.getElementById('rc-pair-modal').style.display = 'flex'; var _rb = document.getElementById('rcp-restore'); if (_rb) _rb.style.display = 'none';
 
   // Populate dropdowns from cache; load in background if cache is empty
   rcPairPopulateRelTypeDropdown();
@@ -17830,6 +17869,16 @@ function openPairRelationDialog() {
 
 function closePairRelationDialog() {
   document.getElementById('rc-pair-modal').style.display = 'none';
+  var _rb = document.getElementById('rcp-restore'); if (_rb) _rb.style.display = 'none';
+}
+// Hide the dialog WITHOUT closing it: what was typed in it (e.g. an unsaved LLM summary reference) stays, so the user can use the chat or the graph and come back.
+function minimizePairRelationDialog() {
+  document.getElementById('rc-pair-modal').style.display = 'none';
+  var _rb = document.getElementById('rcp-restore'); if (_rb) _rb.style.display = 'block';
+}
+function restorePairRelationDialog() {
+  document.getElementById('rc-pair-modal').style.display = 'flex';
+  var _rb = document.getElementById('rcp-restore'); if (_rb) _rb.style.display = 'none';
 }
 
 // Open the pair Create/Edit dialog pre-populated from an existing Cytoscape edge
@@ -17922,7 +17971,7 @@ function openPairRelationDialogForEdge(cyEdge, targetRefUniqueId) {
   rcPairRenderProps();
   rcPairHideRefsPanel();
 
-  document.getElementById('rc-pair-modal').style.display = 'flex';
+  document.getElementById('rc-pair-modal').style.display = 'flex'; var _rb = document.getElementById('rcp-restore'); if (_rb) _rb.style.display = 'none';
 
   // Right-clicked a specific row in the References table — open the
   // References panel straight away (RelationID is already known, see above).
@@ -18344,6 +18393,7 @@ async function rcPairLoadRefs() {
   var inlineRefs = _inlineReferencesForEdge(_rcPair.existingEdge);
   var merged = _mergeInlineAndDbRefs(inlineRefs, dbRefs);
   _rcPair.refs = merged.map(function(r) { return Object.assign({ _mode: 'view' }, r); });
+  _rcPair._deletedRefs = [];
   if (!_rcPair.refs.length) _rcPair.refs = [{ _mode: 'edit', _new: true }];
   _rcPair.refsLoaded = true;
 
@@ -18545,7 +18595,7 @@ function rcPairEditRef()   { _rcPair.refs[_rcPair.refIdx]._mode = 'edit'; rcPair
 function rcPairDeleteRef() {
   var ref = _rcPair.refs[_rcPair.refIdx];
   if (!ref) return;
-  if (!ref._new) ref._deleted = true;
+  if (!ref._new) { ref._deleted = true; (_rcPair._deletedRefs = _rcPair._deletedRefs || []).push(ref); }   // the save sends it with _deleted: the server deletes its row
   _rcPair.refs.splice(_rcPair.refIdx, 1);
   if (_rcPair.refIdx >= _rcPair.refs.length) _rcPair.refIdx = Math.max(0, _rcPair.refs.length - 1);
   rcPairRenderRefNav(); rcPairRenderRefCard();
@@ -18613,7 +18663,7 @@ async function rcPairSaveToDatabase() {
   var refsToSend = _rcPair.refs.filter(function(r) {
     if (r._deleted) return true;
     return Object.keys(r).some(function(k) { return !k.startsWith('_') && r[k]; });
-  });
+  }).concat((_rcPair._deletedRefs || []).filter(function(r) { return r.unique_id; }));      // the references the user deleted: removed from the list shown, still to be deleted in the database
 
   // When editing an existing relation, use its ORIGINAL RelationID as the MERGE
   // key so the server updates the existing record instead of creating a duplicate.
@@ -18633,7 +18683,8 @@ async function rcPairSaveToDatabase() {
   if (oldRelIds.length) {
     deleteOld = await _askYesNo('Delete old relation from database?',
       'The edited relation has a new RelationID (' + _rcPair.currentRelId + '), so it is saved as a new relation.\n' +
-      'Old RelationID: ' + oldRelIds.join(', ') + '.\nYes deletes the old relation from Neo4j and its references from Postgres.');
+      'Old RelationID: ' + oldRelIds.join(', ') + '.\n"Yes" deletes the old relation from Neo4j and its references from Postgres. "No" keeps it. "Cancel" saves nothing and returns to the relation dialog.', true);
+    if (deleteOld === null) return;                       // Cancel: nothing is saved, the dialog stays open
   }
 
   setProgressMsg('⏳ Saving relation' + (deleteOld ? ' and deleting the old one' : '') + '…');
@@ -18687,8 +18738,10 @@ async function rcPairSaveToDatabase() {
       }
       if (_rcPair.currentRelId && _rcPair.currentRelId !== origRelId) {
         savedProps.RelationID = _rcPair.currentRelId;
-        if (refsCache[origRelId] !== undefined) refsCache[_rcPair.currentRelId] = refsCache[origRelId];
       }
+      // the references of the relation changed (added, edited, deleted): the cached lists, under the old and the new RelationID, are dropped and read again from Postgres
+      // (copying the old list to the new RelationID, as before, kept showing the references that were deleted in the dialog)
+      [origRelId, _rcPair.currentRelId].concat(_rcPair._storedRelIds || []).forEach(function(id) { if (id != null) delete refsCache[String(id)]; });
       if (_rcPair.nondirectional) savedProps.directed = false;
       var _urn = (document.getElementById('rcp-edge-urn') || {}).textContent || '';
       if (_urn && _urn !== '\u2014') savedProps.URN = _urn;
@@ -22201,6 +22254,17 @@ function showContextMenu(x, y, type, id, elementId, displayName, properties, rel
     if (el) el.style.display = (type === 'edge' && !isHyperEdgeNode) ? '' : 'none';
   });
 
+  // AlphaMissense link: a GeneticVariant node, or a relation that has a GeneticVariant at one end
+  var amEl = document.getElementById('ctx-alphamissense');
+  if (amEl) {
+    var amVar = false;
+    if (cy && !isHyperEdgeNode) {
+      if (isNode) amVar = cyNode && String(cyNode.data('NodeType') || '') === 'GeneticVariant';
+      else { var amE = cy.getElementById(id); amVar = !!(amE && amE.length && (String(amE.source().data('NodeType') || '') === 'GeneticVariant' || String(amE.target().data('NodeType') || '') === 'GeneticVariant')); }
+    }
+    amEl.style.display = amVar ? '' : 'none';
+  }
+
   var cloneEl   = document.getElementById('ctx-clone');
   var sepEl     = document.getElementById('ctx-sep-clone');
   var uncloneEl = document.getElementById('ctx-unclone');
@@ -23365,6 +23429,7 @@ async function openCurationModal(type, id, elementId, displayName, properties, r
     (type === 'node' ? 'Edit Node: ' : 'Edit Relation: ') + displayName;
   document.getElementById('curation-status').textContent = '';
   document.getElementById('curation-modal').style.display = 'flex';
+  _curationLoadPropNames(type, properties);
 
   var container = document.getElementById('curation-props-container');
   container.innerHTML = '<div class="prop-section-title">Neo4j Properties</div>' + renderCurationPropsHTML(properties);
@@ -23406,11 +23471,49 @@ function closeCurationModal(e) {
   if (e.target === e.currentTarget) document.getElementById('curation-modal').style.display = 'none';
 }
 
+// Property names offered while the user types a new property name: those of the same kind of item on the canvas, and those the database uses
+// (relations: all relationship keys; nodes: keys of the nodes with the same label). The list only suggests: any name can still be typed.
+var _curationPropNames = [];
+async function _curationLoadPropNames(type, properties) {
+  var names = {};
+  function add(k) { k = String(k || ''); if (k && k.charAt(0) !== '_') names[k] = 1; }
+  try {
+    (type === 'node' ? (graphData.nodes || []) : (graphData.edges || [])).forEach(function(it) { Object.keys(it.properties || {}).forEach(add); });
+  } catch (e) {}
+  _curationPropNames = Object.keys(names).sort(function(a, b) { return a.toLowerCase() < b.toLowerCase() ? -1 : 1; });
+  _curationFillPropList();
+  try {
+    var resp = type === 'node'
+      ? await api('/api/schema/node-properties?label=' + encodeURIComponent((properties && properties.NodeType) || ''), null, 'GET')
+      : await api('/api/schema/relation-properties', null, 'GET');
+    (resp && resp.properties || []).forEach(add);
+    _curationPropNames = Object.keys(names).sort(function(a, b) { return a.toLowerCase() < b.toLowerCase() ? -1 : 1; });
+    _curationFillPropList();
+  } catch (e) { /* the names from the canvas stay */ }
+}
+function _curationFillPropList() {
+  var dl = document.getElementById('curation-prop-key-list'), c = document.getElementById('curation-props-container');
+  if (!dl) return;
+  var used = {};
+  if (c) c.querySelectorAll('.prop-key').forEach(function(i) { if (i.readOnly) used[i.value] = 1; });
+  dl.innerHTML = '';
+  _curationPropNames.forEach(function(k) { if (used[k]) return; var o = document.createElement('option'); o.value = k; dl.appendChild(o); });
+}
+// A typed name that matches a known name apart from its case is corrected to the known spelling; a name nobody uses yet is pointed out
+function _curationCheckPropName(inp) {
+  var v = inp.value.trim(), st = document.getElementById('curation-status');
+  if (!v) { if (st) st.textContent = ''; return; }
+  var hit = _curationPropNames.filter(function(k) { return k.toLowerCase() === v.toLowerCase(); })[0];
+  if (hit) { inp.value = hit; if (st) st.textContent = ''; return; }
+  if (st) { st.style.color = '#e0b050'; st.textContent = '"' + v + '" is not a property name used by other items. Check the spelling if you meant an existing one.'; }
+}
+
 function addPropertyRow() {
   var container = document.getElementById('curation-props-container');
   var row = document.createElement('div');
   row.className = 'prop-row';
-  row.innerHTML = '<input class="prop-key" type="text" placeholder="Property name">'
+  _curationFillPropList();
+  row.innerHTML = '<input class="prop-key" type="text" placeholder="Property name" list="curation-prop-key-list" autocomplete="off" onchange="_curationCheckPropName(this)">'
     + '<input class="prop-val" type="text" placeholder="Value">'
     + '<button class="prop-delete" onclick="this.closest(\'.prop-row\').remove()" title="Remove">✕</button>';
   var pgSection = document.getElementById('pg-refs-section');
@@ -23444,7 +23547,13 @@ async function saveCuration() {
     var keyEl = row.querySelector('.prop-key');
     var key = (keyEl ? keyEl.value : null) || row.getAttribute('data-key') || '';
     var val = (row.querySelector('.prop-val') || {}).value || '';
-    if (key.trim()) props[key.trim()] = val;
+    if (!key.trim()) return;
+    // only what the user changed or added is sent: the other values are shown as text and must not be written back
+    var orig = curationTarget.properties ? curationTarget.properties[key.trim()] : undefined;
+    var origTxt = orig == null ? undefined : String(orig);
+    if (origTxt !== undefined && String(val) === origTxt) return;
+    if (origTxt === undefined && String(val) === '') return;
+    props[key.trim()] = val;
   });
 
   try {
@@ -23723,11 +23832,13 @@ function applyTabState(snapshot) {
   if (s.pendingGraphData) {
     var pd = s.pendingGraphData;
     delete s.pendingGraphData;
+    var _pdDesc = s.pendingDescription || ''; delete s.pendingDescription;
     if (pd.table && pd.nodes.length === 0 && pd.edges.length === 0) {
       showQueryResultTable(pd.table);
       _pendingHandledOverlay = true;
     } else {
       hideQueryResultTable();
+      window._nextGraphDescription = _pdDesc;
       renderGraph(pd);
     }
   }
@@ -23878,7 +23989,7 @@ function renderTabBar() {
       ? '<span class="tab-close" title="Close tab">\xd7</span>'
       : '';
     var runningHtml = tab.running ? '<span class="tab-running-dot" title="Query running…"></span>' : '';
-    div.innerHTML = '<span class="tab-name" title="' + escHtml(tab.name) + '">'
+    div.innerHTML = '<span class="tab-name" title="' + escHtml(tab.name + (tab.description ? '\n\n' + String(tab.description).slice(0, 2000) : '')) + '">'
       + escHtml(tab.name) + '</span>' + runningHtml + closeHtml;
 
     div.addEventListener('click', (function(i) {
