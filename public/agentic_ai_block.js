@@ -586,6 +586,17 @@ function _agentLinkTermsOf(names, nodeId, urn) {
 }
 var _agentLinkTerms = [];      // set while a literature reply is rendered
 
+// The article an link of a literature reply points to: "pmid:123456" | "pmcid:PMC123456" | "doi:10.1136/x" ('' for any other link)
+function _agentArticleOfHref(href) {
+  var h = String(href || ''), m;
+  if ((m = /^https:\/\/pubmed\.ncbi\.nlm\.nih\.gov\/(\d{5,9})\/?$/.exec(h))) return 'pmid:' + m[1];
+  if ((m = /^https:\/\/pmc\.ncbi\.nlm\.nih\.gov\/articles\/(PMC\d{4,9})\/?$/i.exec(h))) return 'pmcid:' + m[1].toUpperCase();
+  if ((m = /^https:\/\/europepmc\.org\/article\/MED\/(\d{5,9})$/.exec(h))) return 'pmid:' + m[1];
+  if ((m = /^https:\/\/europepmc\.org\/article\/PMC\/(PMC\d{4,9})$/i.exec(h))) return 'pmcid:' + m[1].toUpperCase();
+  if ((m = /^https:\/\/doi\.org\/(10\.\d{4,9}\/\S+)$/.exec(h))) { try { return 'doi:' + decodeURIComponent(m[1]); } catch (e) { return ''; } }
+  return '';
+}
+
 // Plain LLM text with its article identifiers made clickable: PMID -> PubMed, PMC id -> PubMed Central, DOI -> doi.org, and **bold**.
 // Every link is REBUILT from the validated identifier (never from the text itself), so the text cannot inject a URL.
 function _agentAppendLinked(container, text) {
@@ -599,6 +610,8 @@ function _agentAppendLinked(container, text) {
     var el = document.createElement('a');
     el.textContent = label; el.href = href; el.target = '_blank'; el.rel = 'noopener noreferrer';
     el.style.cssText = 'color:#7ab0ff;text-decoration:underline';
+    var art = _agentArticleOfHref(href);
+    if (art) el.setAttribute('data-article', art);              // "pmid:123", "pmcid:PMC123", "doi:10.x/y": what "Create reference" works from
     return el;
   }
   // [Europe PMC](https://europepmc.org/article/MED/123456) - the only markdown link form accepted here, and only to Europe PMC article pages
@@ -646,7 +659,7 @@ function _agentAppendLinked(container, text) {
   while ((b = BOLD.exec(s)) !== null) {
     if (b.index > last) plain(container, s.slice(last, b.index));
     var st = document.createElement('strong'); plain(st, b[1]);
-    if (/^Database reference sentence from this article/i.test(b[1])) st.style.color = '#f0c674';      // a calm amber: the sentence of the relation's own database reference stands out without alarming
+    if (/^(Database reference sentence from this article|\[this relation has an LLM summary reference to this article\])/i.test(b[1])) st.style.color = '#f0c674';      // a calm amber: the sentence of the relation's own database reference stands out without alarming
     container.appendChild(st);
     last = b.index + b[0].length;
   }
@@ -1345,11 +1358,14 @@ async function _agentEdgeRefs(cyEdge) {
     // only the sentences of Medscan and Curated references are of use: the ClinVar and dbSNP ones are the same boilerplate for every variant
     var sentOK = !/^\s*(Record from (ClinVar|dbSNP)\b|ClinVar: public archive of interpretations)/i.test(String(r.msrc || ''));        // the three default ClinVar sentences are the same for every variant
     var sent = (sentOK && out.length < 120 && (/medscan|curated/i.test(rsrc) && !/clinvar|dbsnp/i.test(rsrc))) ? String(r.msrc || '').trim().slice(0, 1500) : '';       // only the newest 120 references travel with their sentence          // the sentence of the reference in the database (NLP markup; the agent service removes it)
+    var isLlm = /^llm summary$/i.test(rsrc);                          // made earlier with "Create reference"
     if (seen[k]) {                                                    // another reference to the same article: its sentence too (at most 3)
       if (sent && seen[k].msrc.length < 3 && seen[k].msrc.indexOf(sent) < 0) seen[k].msrc.push(sent);
+      if (isLlm) seen[k].llm = true;
       return;
     }
     seen[k] = { pmid: pmid, doi: doi, msrc: sent ? [sent] : [] };
+    if (isLlm) seen[k].llm = true;
     out.push(seen[k]);
   });
   return out;
@@ -1384,6 +1400,46 @@ async function _variantExtraNames(cyNode) {
   return out;
 }
 
+// AlphaMissense (alphamissense.hegelab.org): a link OUT to the page of the variant's gene, scrolled to the changed residue. Nothing is fetched or copied from that site.
+// The gene and residue come from an HGVS name of the variant: NM_005359.6(SMAD4):c.1597C>T (p.Leu533Phe) -> SMAD4, residue 533
+function _alphaMissenseUrl(names) {
+  for (var i = 0; i < (names || []).length; i++) {
+    var m = /^N[MPCGR]_\d+(?:\.\d+)?\(([A-Za-z0-9-]{2,15})\):c\.\S+\s*\(p\.\(?[A-Z][a-z]{2}(\d{1,5})[A-Z][a-z]{2}\)?\)/.exec(String(names[i] || '').trim());
+    if (m) return 'https://alphamissense.hegelab.org/hotspot?uid=' + encodeURIComponent(m[1]) + '&resi=' + m[2];
+  }
+  return '';
+}
+async function openAlphaMissenseFromContext() {
+  hideContextMenu();
+  if (!contextTarget || !cy) return;
+  var v = null;
+  if (contextTarget.type === 'node') v = cy.getElementById(contextTarget.id);
+  else {
+    var e = cy.getElementById(contextTarget.id);
+    if (e && e.length) v = String(e.source().data('NodeType') || '') === 'GeneticVariant' ? e.source() : e.target();
+  }
+  if (!v || !v.length || String(v.data('NodeType') || '') !== 'GeneticVariant') return;
+  var url = _alphaMissenseUrl(await _agentNodeNames(v));
+  if (!url) { showAlignHint('No HGVS name with a protein change (such as NM_005359.6(SMAD4):c.1597C>T (p.Leu533Phe)) was found for this variant.'); return; }
+  window.open(url, '_blank', 'noopener,noreferrer');
+}
+
+// " (TP53)": the gene symbol of a variant, to make sense of its references - the first of the variant's extra names that is a gene symbol (one word, letters and digits)
+function _geneOfVariant(extra) {
+  var g = (extra || []).filter(function(x) { return /^[A-Za-z][A-Za-z0-9-]{1,11}$/.test(String(x).trim()); })[0];
+  return g ? ' (' + String(g).trim() + ')' : '';
+}
+// "(FunctionalAssociation, RelationID: 498111998800241132, -4955356901835922558)": the relation type, the effect and the RelationID(s) of the edge
+function _relTitleSuffix(relType, effect, cyEdge) {
+  var ids = cyEdge.data('relIds') || (cyEdge.data('relId') ? [cyEdge.data('relId')] : []);
+  ids = ids.map(function(x) { return String(x).trim(); }).filter(function(x) { return /^-?\d+$/.test(x); });
+  var parts = [];
+  if (relType) parts.push(relType);
+  if (effect) parts.push(effect);
+  if (ids.length) parts.push('RelationID: ' + ids.join(', '));
+  return parts.length ? ' (' + parts.join(', ') + ')' : '';
+}
+
 function summarizeRecentArticlesFromContext() { return _summarizeRelationLiterature('articles'); }
 async function _summarizeRelationLiterature(kind) {
   hideContextMenu();
@@ -1398,9 +1454,15 @@ async function _summarizeRelationLiterature(kind) {
   if (_agentCurrentMode !== 'llm') switchAgentMode('llm');
   if (!_agentPanelOpen) toggleAgenticPanel();
   var relType = e.data('relType') || '', effect = e.data('effect') || '';
-  var msg = (kind === 'methods' ? 'Summarize the methods of the 10 most recent full-text articles about ' : 'Summarize the 10 most recent articles about ') + sn[0] + ' \u2192 ' + tn[0] + (relType ? ' (' + relType + (effect ? ', ' + effect : '') + ')' : '');
+  var msg = (kind === 'methods' ? 'Summarize the methods of the 10 most recent full-text articles about ' : 'Summarize the 10 most recent articles about ') + sn[0] + _geneOfVariant(sx) + ' \u2192 ' + tn[0] + _geneOfVariant(tx) + _relTitleSuffix(relType, effect, e);
   _agentAppendMessage('user', msg);
   _agentChatHistory.push({ role: 'user', content: msg });
+  // the relation the articles belong to: "Create reference" (text selected in the reply) adds its reference to this relation
+  var sIsVar = String(s.data('NodeType') || '') === 'GeneticVariant', tIsVar = String(t.data('NodeType') || '') === 'GeneticVariant';
+  var _rel = { edgeId: e.id(), srcId: s.id(), tgtId: t.id(), srcUrn: String(s.data('URN') || ''), tgtUrn: String(t.data('URN') || ''), relType: relType, variant: tIsVar && !sIsVar ? tn.slice(0, 30) : (sIsVar ? sn.slice(0, 30) : []), disease: tIsVar && !sIsVar ? sn.slice(0, 6) : tn.slice(0, 6) };
+  _rel.key = 'r' + (++_agentRelSeq);
+  _agentRelations[_rel.key] = _rel;                        // each reply is tagged with its own relation (below): Create reference uses the relation of the reply the selected link is in
+  _agentLastRelation = _rel;
   var sendBtn = document.getElementById('agent-send-btn'), thinking = document.getElementById('agent-thinking-indicator');
   if (sendBtn) sendBtn.disabled = true;
   if (thinking) thinking.style.display = 'inline';
@@ -1411,6 +1473,8 @@ async function _summarizeRelationLiterature(kind) {
     _agentChatHistory.push({ role: 'assistant', content: reply });
     _agentLinkTerms = _agentLinkTermsOf(sn, s.id(), s.data('URN')).concat(_agentLinkTermsOf(tn, t.id(), t.data('URN')));
     try { _agentAppendMessage('assistant', reply); } finally { _agentLinkTerms = []; }
+    var _box = document.getElementById('agent-chat-messages');
+    if (_box && _box.lastElementChild) _box.lastElementChild.setAttribute('data-rel-key', _rel.key);
   } catch (err) {
     _agentAppendMessage('assistant', 'Could not summarize the ' + (kind === 'methods' ? 'methods' : 'articles') + ': ' + (err.message || err));
   } finally {
@@ -2264,17 +2328,40 @@ function _agentSelectionText() {
   return String(sel.toString() || '').trim();
 }
 
+// the article links (PMID / DOI / PMC / Europe PMC) inside the selected text of the chat: [{ref:'pmid:123'}...], the first one decides
+function _agentSelectedArticles() {
+  var sel = window.getSelection ? window.getSelection() : null, box = document.getElementById('agent-chat-messages');
+  if (!sel || sel.isCollapsed || !box || !sel.rangeCount) return [];
+  var rng = sel.getRangeAt(0), out = [], seen = {};
+  box.querySelectorAll('a[data-article]').forEach(function(a) {
+    var k = a.getAttribute('data-article');
+    if (!seen[k] && rng.intersectsNode(a)) { seen[k] = 1; out.push(k); }
+  });
+  return out;
+}
+
 function _agentUpdateSelectionButton() {
   var txt = _agentSelectionText();
   if (!txt || txt.length < 8) { if (_selBtn) _selBtn.style.display = 'none'; return; }
   if (!_selBtn) {
     _selBtn = document.createElement('button');
-    _selBtn.textContent = '🕸 Text2graph from selection';
-    _selBtn.title = 'Build a graph from the selected text';
     _selBtn.style.cssText = 'position:fixed;z-index:6000;padding:5px 11px;background:#4f8ef7;border:none;border-radius:5px;color:#fff;font-size:12px;font-weight:600;cursor:pointer;box-shadow:0 2px 8px rgba(0,0,0,.5)';
     _selBtn.onmousedown = function(e) { e.preventDefault(); };   // keep the selection
-    _selBtn.onclick = function() { var t = _agentSelectionText(); _selBtn.style.display = 'none'; if (t) agentBuildGraph(t); };
+    _selBtn.onclick = function() {
+      var arts = _agentSelectedArticles(), t = _agentSelectionText();
+      _selBtn.style.display = 'none';
+      if (arts.length) agentCreateReference(arts);
+      else if (t) agentBuildGraph(t);
+    };
     document.body.appendChild(_selBtn);
+  }
+  // text that holds the link of an article: the button creates a reference from that article; any other text: Text2graph
+  if (_agentSelectedArticles().length) {
+    _selBtn.textContent = '\uD83D\uDCCE Create reference';
+    _selBtn.title = 'Summarize the linked article (3 sentences, mutation and disease) as a new reference of the relation you summarized; you approve it in the relation dialog';
+  } else {
+    _selBtn.textContent = '🕸 Text2graph from selection';
+    _selBtn.title = 'Build a graph from the selected text';
   }
   var r = window.getSelection().getRangeAt(0).getBoundingClientRect();
   _selBtn.style.display = '';
@@ -2286,6 +2373,99 @@ document.addEventListener('mouseup', function(e) {
   setTimeout(_agentUpdateSelectionButton, 0);
 });
 document.addEventListener('keyup', function(e) { if (e.key === 'Shift' || /^Arrow/.test(e.key)) _agentUpdateSelectionButton(); });
+
+var _agentLastRelation = null;     // {edgeId, variant: [names], disease: [names]} of the last "Summarize ... articles" request
+var _agentRefBusy = false;
+var _agentRelations = {}, _agentRelSeq = 0;      // key -> relation of a "Summarize ... articles" reply; the reply carries the key in data-rel-key
+
+// the relation of the reply that holds the selected article link (the first selected link; not the last relation that was summarized)
+function _agentSelectedRelation() {
+  var sel = window.getSelection ? window.getSelection() : null, box = document.getElementById('agent-chat-messages');
+  if (!sel || sel.isCollapsed || !box || !sel.rangeCount) return null;
+  var rng = sel.getRangeAt(0), found = null;
+  box.querySelectorAll('a[data-article]').forEach(function(a) {
+    if (!found && rng.intersectsNode(a)) { var b = a.closest('[data-rel-key]'); if (b) found = _agentRelations[b.getAttribute('data-rel-key')] || null; }
+  });
+  return found;
+}
+
+// The relation of the last "Summarize ... articles" request. Saving a reference can replace the relation (a new RelationID, the old edge is removed from the canvas),
+// so when the edge itself is gone it is looked for again by its two nodes (id, else URN) and its relation type; the one with the most recent canvas id is taken.
+function _agentFindRelationEdge(rel) {
+  if (!rel || typeof cy === 'undefined' || !cy) return null;
+  var e = cy.getElementById(rel.edgeId);
+  if (e && e.length) return e;
+  function nodeOf(id, urn) {
+    var n = id ? cy.getElementById(id) : null;
+    if (n && n.length) return n;
+    if (urn) { var m = cy.nodes().filter(function(x) { return String(x.data('URN') || '') === urn; }); if (m.length) return m[0]; }
+    return null;
+  }
+  var a = nodeOf(rel.srcId, rel.srcUrn), b = nodeOf(rel.tgtId, rel.tgtUrn);
+  if (!a || !b) return null;
+  var cand = a.edgesWith(b).filter(function(x) { return !rel.relType || String(x.data('relType') || '') === rel.relType; });
+  if (!cand.length) cand = a.edgesWith(b);
+  if (!cand.length) return null;
+  // direction: the edges that run the same way as the original relation (source -> target) come first; the reverse ones only when there is none
+  var same = cand.filter(function(x) { return x.source().id() === a.id(); });
+  if (same.length) cand = same;
+  var best = cand[cand.length - 1];                        // the last drawn one: the relation that was just saved
+  rel.edgeId = best.id();                                  // from now on it is found directly
+  return best;
+}
+
+// "Create reference": the article of the selected link is summarized by the LLM (3 sentences: mutation and disease) and opened as a NEW reference in
+// Create/Edit Binary Relation of the relation that was summarized. Nothing is written: the user presses "Save to database" to approve it.
+async function agentCreateReference(arts) {
+  if (_agentRefBusy) return;
+  var rel = _agentSelectedRelation() || _agentLastRelation;       // a reply loaded from a saved chat has no relation of its own: the last summarized one
+  var edge = _agentFindRelationEdge(rel);
+  if (!edge || !edge.length) {
+    _agentAppendMessage('assistant', 'Create reference adds the article to a relation: right-click the relation and choose "Summarize 10 recent articles" first (its graph tab must be open), then select the links of an article in the reply.');
+    return;
+  }
+  if (typeof currentRole === 'undefined' || (currentRole !== 'user' && currentRole !== 'admin')) {
+    _agentAppendMessage('assistant', 'Creating a reference needs a curator (user or admin) account.');
+    return;
+  }
+  var ids = {};
+  arts.forEach(function(a) { var i = a.indexOf(':'); if (!ids[a.slice(0, i)]) ids[a.slice(0, i)] = a.slice(i + 1); });
+  var label = ids.pmid ? 'PMID ' + ids.pmid : (ids.doi ? 'DOI ' + ids.doi : ids.pmcid);
+  // the relation may already hold a reference to this article that was made with "Create reference" (Source: LLM summary): the user is told and can skip it
+  try {
+    var have = (await _agentEdgeRefs(edge)).filter(function(r) { return r.llm && ((ids.pmid && String(r.pmid) === ids.pmid) || (ids.doi && String(r.doi).toLowerCase() === ids.doi.toLowerCase())); });
+    if (have.length && typeof _askYesNo === 'function') {
+      var again = await _askYesNo('Already summarized', 'This relation already has a reference to ' + label + ' with an LLM summary (Source: LLM summary).\nYes creates another reference to it anyway. No skips this article.', true);
+      if (!again) { _agentAppendMessage('assistant', label + ' skipped: the relation already has an LLM summary reference to it.'); return; }
+    }
+  } catch (err) { /* the check is a help only: the reference is created */ }
+  _agentRefBusy = true;
+  var sendBtn = document.getElementById('agent-send-btn'), thinking = document.getElementById('agent-thinking-indicator');
+  if (sendBtn) sendBtn.disabled = true;
+  if (thinking) thinking.style.display = 'inline';
+  _agentAppendMessage('assistant', '\uD83D\uDCCE Downloading ' + label + ' and summarizing it for the relation ' + ((rel.variant && rel.variant[0]) || '') + ' \u2192 ' + ((rel.disease && rel.disease[0]) || '') + (Object.keys(ids).length && arts.length > 1 ? ' (several articles are selected: the first one is used)' : '') + '\u2026');
+  try {
+    var r = await api('/api/agent/article-reference', { pmid: ids.pmid || '', doi: ids.doi || '', pmcid: ids.pmcid || '', variant: rel.variant, disease: rel.disease, llm: {} });
+    if (!r || !r.ok) { _agentAppendMessage('assistant', 'Could not create the reference: ' + ((r && r.error) || 'no answer')); return; }
+    var ref = r.reference || {};
+    if (ref.authors && ref.authors.length > 1000) ref.authors = ref.authors.slice(0, 1000);
+    _agentAppendMessage('assistant', 'Summary of ' + label + ' (from ' + r.basis + '): ' + ref.msrc + '\n\nThe new reference is open in the relation dialog (Source: LLM summary). Check it and press "Save to database" to add it to the relation.');
+    openPairRelationDialogForEdge(edge);
+    await rcPairToggleRefs();                              // the references of the relation
+    if (!_rcPair.refsLoaded) { await rcPairLoadRefs(); }
+    var blank = _rcPair.refs.length && _rcPair.refs[_rcPair.refs.length - 1]._new && !Object.keys(_rcPair.refs[_rcPair.refs.length - 1]).some(function(k) { return k !== '_mode' && k !== '_new'; });
+    if (blank) _rcPair.refs.pop();                         // the empty placeholder of a relation without references
+    _rcPair.refs.push(Object.assign({ _mode: 'edit', _new: true }, ref));
+    _rcPair.refIdx = _rcPair.refs.length - 1;
+    rcPairRenderRefNav(); rcPairRenderRefCard();
+  } catch (err) {
+    _agentAppendMessage('assistant', 'Could not create the reference: ' + (err && err.message ? err.message : err));
+  } finally {
+    _agentRefBusy = false;
+    if (sendBtn) sendBtn.disabled = false;
+    if (thinking) thinking.style.display = 'none';
+  }
+}
 
 // Extract {entities:[{name,abbr,synonyms}], relations:[{source,target,effect}]} from free text.
 
