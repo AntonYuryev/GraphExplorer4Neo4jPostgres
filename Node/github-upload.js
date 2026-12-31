@@ -63,7 +63,7 @@ const TARGETS = [
 ];
 
 // Files to upload — relative to the application folder (the parent of this script's Node/ folder).
-// settings.json / users.json / agent_library/ are intentionally NOT here —
+// settings.json / users.json / agent_skills/agent_library/ are intentionally NOT here —
 // they hold live credentials and per-installation state. See .gitignore.
 const FILES = [
   // application
@@ -85,12 +85,12 @@ const FILES = [
   'Python/cypher_guard.py',          // write guard: the AI agent never runs a Cypher statement that changes the database (imported by text2cypher_agent.py and agent_service.py)
   'Python/rnef_to_json.py',
   'Python/rnef_index.py',
-  'cypher_examples.json',
+  'agent_skills/cypher_examples.json',
   'Python/requirements_agent.txt',
   'package.json',
   'package-lock.json',
   'settings.example.json',
-  'agent_library/user_vocabulary.json',
+  'agent_skills/agent_library/user_vocabulary.json',
   'agent_skills/text2cypher/explain-a-cypher-query.md',
   'agent_skills/summarize/conflicting-evidence.md',
   'agent_skills/curate/validate-effect-sign.md',
