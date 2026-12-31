@@ -66,24 +66,25 @@ const TARGETS = [
 const FILES = [
   // application
   'server.js',
-  'rnef_import_runner.py',
-  'curation_runner.py',
-  'node_citation_runner.py', // Database -> Node citation count
-  'relation_citation_runner.py', // Database -> Relation citation enrichment
-  'relation_confidence_runner.py', // Database -> Relation confidence
-  'ranking_runner.py',      // Ranking -> Indications for targets
-  'ranking_compare.py',     // compares the results of two ranking runs (usage in its docstring)
-  'ranking_paginate.py',    // big result sheets of the ranking viewer (pages, sort, filter)
-  'agent_service.py',
-  'medscan_markup.py',      // Text2graph "Find entities": marks up text with a local Medscan installation (imported by text2cypher_agent.py)
-  'ncbi_articles.py',       // NCBI PubMed/PMC backup for Europe PMC (imported by agent_service.py)
-  'summarize_agent.py',
-  'text2cypher_agent.py',
-  'cypher_guard.py',          // write guard: the AI agent never runs a Cypher statement that changes the database (imported by text2cypher_agent.py and agent_service.py)
-  'rnef_to_json.py',
-  'rnef_index.py',
+  // Python code: everything is in the Python/ folder (same path in the repository)
+  'Python/rnef_import_runner.py',
+  'Python/curation_runner.py',
+  'Python/node_citation_runner.py', // Database -> Node citation count
+  'Python/relation_citation_runner.py', // Database -> Relation citation enrichment
+  'Python/relation_confidence_runner.py', // Database -> Relation confidence
+  'Python/ranking_runner.py',      // Ranking -> Indications for targets
+  'Python/ranking_compare.py',     // compares the results of two ranking runs (usage in its docstring)
+  'Python/ranking_paginate.py',    // big result sheets of the ranking viewer (pages, sort, filter)
+  'Python/agent_service.py',
+  'Python/medscan_markup.py',      // Text2graph "Find entities": marks up text with a local Medscan installation (imported by text2cypher_agent.py)
+  'Python/ncbi_articles.py',       // NCBI PubMed/PMC backup for Europe PMC (imported by agent_service.py)
+  'Python/summarize_agent.py',
+  'Python/text2cypher_agent.py',
+  'Python/cypher_guard.py',          // write guard: the AI agent never runs a Cypher statement that changes the database (imported by text2cypher_agent.py and agent_service.py)
+  'Python/rnef_to_json.py',
+  'Python/rnef_index.py',
   'cypher_examples.json',
-  'requirements_agent.txt',
+  'Python/requirements_agent.txt',
   'package.json',
   'package-lock.json',
   'settings.example.json',
@@ -112,19 +113,19 @@ const FILES = [
   'public/vendor/jszip.min.js',
   'scripts/vendor-libs.js',
   // ResnetGraph library subset imported by the Python runners (Import RNEF, Curate, Refresh Reference count, agents)
-  'ResnetGraph/ElsevierAPI/api/MedscanAPI/medscan.py',   // imported by text2cypher_agent.py (MedScan)
-  'ResnetGraph/ElsevierAPI/api/EmbioPSG_API/cypher.py',
-  'ResnetGraph/ElsevierAPI/api/EmbioPSG_API/postgres.py',
-  'ResnetGraph/ElsevierAPI/api/EmbioPSG_API/PSnx2Neo4j.py',
-  'ResnetGraph/ElsevierAPI/api/ResnetAPI/NetworkxObjects.py',
-  'ResnetGraph/ElsevierAPI/api/ResnetAPI/references.py',
-  'ResnetGraph/ElsevierAPI/api/ResnetAPI/ResnetGraph.py',
-  'ResnetGraph/ElsevierAPI/api/ResnetAPI/SemanticSearchNeo4j.py',     // ranking base class
-  'ResnetGraph/ElsevierAPI/api/ResnetAPI/TargetIndicationsNeo4j.py',  // Indications4targets (ranking algorithm)
-  'ResnetGraph/ElsevierAPI/api/ResnetAPI/PSPathway.py',
-  'ResnetGraph/ElsevierAPI/utils/utils.py',
-  'ResnetGraph/ElsevierAPI/utils/pandas/panda_tricks.py',
-  'ResnetGraph/scripts/Neo4j/GraphCurator.cypher',   // Database -> Curate steps
+  'Python/ResnetGraph/ElsevierAPI/api/MedscanAPI/medscan.py',   // imported by text2cypher_agent.py (MedScan)
+  'Python/ResnetGraph/ElsevierAPI/api/EmbioPSG_API/cypher.py',
+  'Python/ResnetGraph/ElsevierAPI/api/EmbioPSG_API/postgres.py',
+  'Python/ResnetGraph/ElsevierAPI/api/EmbioPSG_API/PSnx2Neo4j.py',
+  'Python/ResnetGraph/ElsevierAPI/api/ResnetAPI/NetworkxObjects.py',
+  'Python/ResnetGraph/ElsevierAPI/api/ResnetAPI/references.py',
+  'Python/ResnetGraph/ElsevierAPI/api/ResnetAPI/ResnetGraph.py',
+  'Python/ResnetGraph/ElsevierAPI/api/ResnetAPI/SemanticSearchNeo4j.py',     // ranking base class
+  'Python/ResnetGraph/ElsevierAPI/api/ResnetAPI/TargetIndicationsNeo4j.py',  // Indications4targets (ranking algorithm)
+  'Python/ResnetGraph/ElsevierAPI/api/ResnetAPI/PSPathway.py',
+  'Python/ResnetGraph/ElsevierAPI/utils/utils.py',
+  'Python/ResnetGraph/ElsevierAPI/utils/pandas/panda_tricks.py',
+  'Python/ResnetGraph/scripts/Neo4j/GraphCurator.cypher',   // Database -> Curate steps
   // repository files
   'github-upload.js',      // publish to GitHub (reads GITHUB_TOKEN / GithubToken.txt; holds no secret)
   'github-download.js',    // restore from GitHub
@@ -287,10 +288,10 @@ const ELSEVIERAPI_TARGET = {
   remoteDir: (process.env.GH_REMOTE_DIR || 'ElsevierAPI').replace(/^\/+|\/+$/g, ''),
   token:     TOKEN,
 };
-const ELSEVIERAPI_LOCAL = path.join(__dirname, 'ResnetGraph', 'ElsevierAPI');
-// Files from outside ResnetGraph/ElsevierAPI that also go to this repo: local path → path in the repo.
+const ELSEVIERAPI_LOCAL = path.join(__dirname, 'Python', 'ResnetGraph', 'ElsevierAPI');
+// Files from outside Python/ResnetGraph/ElsevierAPI that also go to this repo: local path → path in the repo.
 const ELSEVIERAPI_EXTRA_FILES = {
-  'ResnetGraph/scripts/Neo4j/GraphCurator.cypher': 'scripts/Neo4j/GraphCurator.cypher',   // GitHub paths are case-sensitive: the folder there is "Neo4j"
+  'Python/ResnetGraph/scripts/Neo4j/GraphCurator.cypher': 'scripts/Neo4j/GraphCurator.cypher',   // GitHub paths are case-sensitive: the folder there is "Neo4j"
 };
 const DRY_RUN = process.argv.includes('--dry-run');
 const SKIP_DIRS  = new Set(['__pycache__', '.git', 'node_modules', '.ipynb_checkpoints']);
